@@ -135,12 +135,9 @@ def get_timezone(guild_id=None):
 
 
 BOT_NAME = "! maja !"
-BOT_CREATOR = "! ZER"
-BOT_COLLABORATORS = "! Unbekannt"
 BOT_CREDITS = "Created by ! ZER and ! Unbekannt"
 TIMEZONE = "Europe/Athens"
-UPLOADER_FORM = "https://docs.google.com/forms/d/e/1FAIpQLScEXtR945KYxZovhw4mTNnJ3CLOIBs06kQUiKeYjzJP1A-T9Q/viewform?usp=dialog"
-MODERATOR_FORM = "https://docs.google.com/forms/d/e/1FAIpQLScmr7q3XpXUNbrXMdpIeev0OoZv-yAWZoOWMbP6EDSp3lGdHA/viewform?usp=sharing&ouid=117835685606289606539"
+TRANSCRIPT_UPLOAD_LIMIT = 8_000_000
 BASE_DIR = Path(__file__).resolve().parent
 DATABASE = str(BASE_DIR / "database.db")
 TRANSCRIPT_FOLDER = str(BASE_DIR / "transcripts")

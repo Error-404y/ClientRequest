@@ -3,23 +3,25 @@ from datetime import datetime
 
 import aiosqlite
 import discord
-import pytz
 from discord.ext import commands, tasks
 
 import config
-from utils.database import escalation_event_exists, register_escalation_event
+from utils import ticket_lifecycle
+from utils.embeds import DANGER, WARNING, build
 from utils.logger import log_exception, log_performance, log_ticket
+from utils.members import is_online
 from utils.permissions import is_staff
-
-
-def guild_timezone(guild_id):
-    return pytz.timezone(config.get_timezone(guild_id))
+from utils.ticket_database import (
+    get_open_tickets,
+    register_escalation_event,
+    remove_escalation_event,
+)
 
 
 def minutes_since(value, guild_id, now=None):
     if not value:
         return 0.0
-    timezone = guild_timezone(guild_id)
+    timezone = ticket_lifecycle.guild_timezone(guild_id)
     parsed = datetime.fromisoformat(value)
     if parsed.tzinfo is None:
         parsed = timezone.localize(parsed)
@@ -27,29 +29,22 @@ def minutes_since(value, guild_id, now=None):
     return max(0.0, (current - parsed.astimezone(timezone)).total_seconds() / 60.0)
 
 
-def staff_role_ids(guild_id):
-    guild_config = config.get_guild_config(guild_id)
-    return set(guild_config["OWNER_ROLES"]) | {
+def staff_coverage(guild):
+    guild_config = config.get_guild_config(guild.id)
+    role_ids = set(guild_config["OWNER_ROLES"]) | {
         guild_config["MOD_ROLE"],
         guild_config["TRIAL_MOD_ROLE"],
     }
-
-
-def online_staff(guild):
-    return [
+    roles = [guild.get_role(role_id) for role_id in role_ids]
+    online = [
         member
         for member in guild.members
-        if not member.bot
-        and is_staff(member)
-        and member.status not in {discord.Status.offline, discord.Status.invisible}
+        if not member.bot and is_staff(member) and is_online(member)
     ]
-
-
-def unavailable_staff_mentions(guild):
-    if online_staff(guild):
-        return ""
-    roles = [guild.get_role(role_id) for role_id in staff_role_ids(guild.id)]
-    return " ".join(role.mention for role in roles if role is not None)
+    return {
+        "online": len(online),
+        "roles": " ".join(role.mention for role in roles if role is not None),
+    }
 
 
 class Escalations(commands.Cog):
@@ -64,170 +59,116 @@ class Escalations(commands.Cog):
 
     async def send_escalation(
         self,
-        guild,
         channel,
+        coverage,
         event_key,
         title,
         description,
-        severity,
+        critical,
         user_id=None,
-        always_mention_staff=False,
+        mention_roles=False,
     ):
-        timezone = guild_timezone(guild.id)
-        created_at = datetime.now(timezone).isoformat()
+        guild = channel.guild
         registered = await register_escalation_event(
-            guild.id, channel.id, event_key, created_at
+            guild.id, channel.id, event_key, ticket_lifecycle.now_iso(guild.id)
         )
         if not registered:
             return False
-
-        active_staff = online_staff(guild)
-        role_mentions = (
-            " ".join(
-                role.mention
-                for role_id in staff_role_ids(guild.id)
-                if (role := guild.get_role(role_id)) is not None
-            )
-            if always_mention_staff
-            else unavailable_staff_mentions(guild)
-        )
+        role_mentions = coverage["roles"] if mention_roles or not coverage["online"] else ""
         user_mention = f"<@{user_id}>" if user_id else ""
-        notification_content = " ".join(
-            value for value in (user_mention, role_mentions) if value
+        content = " ".join(value for value in (user_mention, role_mentions) if value)
+        embed = build(
+            title,
+            description,
+            color=DANGER if critical else WARNING,
+            fields=(
+                ("Severity", "Critical" if critical else "High"),
+                ("Staff Online", str(coverage["online"])),
+            ),
+            footer="Escalation",
         )
-        color = 0xED4245 if severity == "Critical" else 0xF0B232
-        embed = discord.Embed(
-            title=title,
-            description=description,
-            color=color,
-            timestamp=datetime.now(timezone),
-        )
-        embed.add_field(name="Severity", value=severity, inline=True)
-        embed.add_field(name="Online Staff", value=str(len(active_staff)), inline=True)
-        embed.add_field(
-            name="Required Action",
-            value="Review, claim, and respond to this ticket as soon as possible.",
-            inline=False,
-        )
-        if not active_staff:
-            embed.add_field(
-                name="Staff Coverage",
-                value="No online staff member was detected. Configured staff roles have been notified.",
-                inline=False,
-            )
-        embed.set_footer(text=f"{config.BOT_NAME} | Automated Escalation")
-
         try:
             await channel.send(
-                content=notification_content or None,
+                content=content or None,
                 embed=embed,
                 allowed_mentions=discord.AllowedMentions(
-                    roles=bool(role_mentions),
-                    users=bool(user_mention),
-                    everyone=False,
+                    roles=bool(role_mentions), users=bool(user_mention), everyone=False
                 ),
             )
         except discord.HTTPException:
-            async with aiosqlite.connect(config.DATABASE) as db:
-                await db.execute(
-                    "DELETE FROM escalation_events WHERE guild_id=? AND channel_id=? AND event_key=?",
-                    (guild.id, channel.id, event_key),
-                )
-                await db.commit()
+            await remove_escalation_event(guild.id, channel.id, event_key)
             raise
-
         log_ticket(
             title,
             channel,
-            details=f"Event: {event_key}, Online staff: {len(active_staff)}",
+            details=f"Event: {event_key}, Online staff: {coverage['online']}",
         )
         return True
+
+    async def check_ticket(self, channel, ticket, coverage):
+        reference = ticket["waiting_changed_at"] or ticket["created_at"]
+        response_cycle = str(reference).replace(":", "-")
+        if str(ticket["priority"]).lower() == "high":
+            await self.send_escalation(
+                channel,
+                coverage,
+                "high_priority",
+                "High Priority Ticket",
+                "This ticket is marked as high priority and needs prompt attention.",
+                critical=True,
+            )
+        if ticket["waiting_on"] != "staff":
+            return
+        waiting_minutes = minutes_since(reference, channel.guild.id)
+        review_after = config.TICKET_REVIEW_ESCALATION_HOURS * 60
+        overdue_after = config.NO_RESPONSE_ESCALATION_HOURS * 60
+        if review_after <= waiting_minutes < overdue_after:
+            await self.send_escalation(
+                channel,
+                coverage,
+                f"six_hour_ticket_review:{response_cycle}",
+                "Ticket Needs Review",
+                f"No staff reply for {config.TICKET_REVIEW_ESCALATION_HOURS} hours. Please claim and answer this ticket.",
+                critical=False,
+            )
+        elif waiting_minutes >= overdue_after:
+            await self.send_escalation(
+                channel,
+                coverage,
+                f"no_response_24h:{response_cycle}",
+                "Ticket Overdue",
+                f"No staff reply for {config.NO_RESPONSE_ESCALATION_HOURS} hours. The staff roles have been notified.",
+                critical=True,
+                user_id=ticket["user_id"],
+                mention_roles=True,
+            )
 
     @tasks.loop(minutes=5)
     async def audit_escalations(self):
         started = time.perf_counter()
-        async with aiosqlite.connect(config.DATABASE) as db:
-            cursor = await db.execute(
-                "SELECT channel_id, guild_id, user_id, created_at, priority, waiting_on, waiting_changed_at FROM tickets WHERE status='open'"
-            )
-            tickets = await cursor.fetchall()
-
-        for (
-            channel_id,
-            guild_id,
-            user_id,
-            created_at,
-            priority,
-            waiting_on,
-            waiting_changed_at,
-        ) in tickets:
+        tickets_by_guild = {}
+        for ticket in await get_open_tickets():
+            tickets_by_guild.setdefault(ticket["guild_id"], []).append(ticket)
+        for guild_id, tickets in tickets_by_guild.items():
             guild = self.bot.get_guild(guild_id)
-            channel = guild.get_channel(channel_id) if guild else None
-            if guild is None or channel is None:
+            if guild is None or not config.is_guild_configured(guild_id):
                 continue
-            try:
-                response_reference = waiting_changed_at or created_at
-                response_cycle = str(response_reference).replace(":", "-")
-
-                if str(priority).lower() == "high":
-                    await self.send_escalation(
-                        guild,
-                        channel,
-                        f"high_priority:{response_cycle}",
-                        "High-Priority Ticket",
-                        "This ticket has been classified as high priority and requires prompt review.",
-                        "Critical",
-                    )
-
-                if waiting_on != "staff":
+            coverage = staff_coverage(guild)
+            for ticket in tickets:
+                channel = guild.get_channel(ticket["channel_id"])
+                if channel is None:
                     continue
-
-                ticket_age_minutes = minutes_since(response_reference, guild.id)
-
-                if (
-                    ticket_age_minutes >= config.TICKET_REVIEW_ESCALATION_HOURS * 60
-                    and ticket_age_minutes < config.NO_RESPONSE_ESCALATION_HOURS * 60
-                ):
-                    await self.send_escalation(
-                        guild,
-                        channel,
-                        f"six_hour_ticket_review:{response_cycle}",
-                        "Ticket Review Required",
-                        f"This ticket has remained open for {config.TICKET_REVIEW_ESCALATION_HOURS} hours and requires staff review. This is the only scheduled staff escalation before the 24-hour no-response check.",
-                        "High",
+                try:
+                    await self.check_ticket(channel, ticket, coverage)
+                except Exception as error:
+                    log_exception(
+                        "ESCALATION",
+                        error,
+                        guild=guild,
+                        channel=channel,
+                        context="Ticket escalation check failed",
                     )
-
-                no_response_event = f"no_response_24h:{response_cycle}"
-                if (
-                    ticket_age_minutes >= config.NO_RESPONSE_ESCALATION_HOURS * 60
-                    and not await escalation_event_exists(
-                        guild.id, channel.id, no_response_event
-                    )
-                ):
-                    await self.send_escalation(
-                        guild,
-                        channel,
-                        no_response_event,
-                        "24-Hour Response Required",
-                        f"This ticket has been waiting for staff for {config.NO_RESPONSE_ESCALATION_HOURS} hours. The configured staff roles must review and respond.",
-                        "Critical",
-                        user_id=user_id,
-                        always_mention_staff=True,
-                    )
-
-            except Exception as error:
-                log_exception(
-                    "ESCALATION",
-                    error,
-                    guild=guild,
-                    channel=channel,
-                    context="Ticket escalation audit failed",
-                )
-        log_performance(
-            "worker.escalation_audit",
-            started,
-            threshold_ms=1500,
-        )
+        log_performance("worker.escalation_audit", started, threshold_ms=1500)
 
     @audit_escalations.before_loop
     async def before_audit_escalations(self):
@@ -235,9 +176,7 @@ class Escalations(commands.Cog):
 
     @audit_escalations.error
     async def audit_escalations_error(self, error):
-        log_exception(
-            "ESCALATION", error, context="Escalation background worker stopped"
-        )
+        log_exception("ESCALATION", error, context="Escalation background worker stopped")
 
 
 async def setup(bot):

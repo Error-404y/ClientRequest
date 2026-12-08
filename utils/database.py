@@ -10,48 +10,7 @@ import aiosqlite
 import pytz
 
 import config
-from utils import ticket_database as _ticket_database
 from utils.logger import log_db, log_exception
-
-TICKET_DATABASE_EXPORTS = frozenset([
-    "auto_assign_ticket",
-    "close_ticket",
-    "create_ticket_record",
-    "delete_ticket_form",
-    "escalation_event_exists",
-    "get_latest_closed_ticket_for_user_type",
-    "get_open_ticket_for_user",
-    "get_staff_availability",
-    "get_ticket_controls",
-    "get_ticket_form",
-    "get_ticket_forms",
-    "get_ticket_owner",
-    "get_ticket_panels",
-    "get_ticket_record",
-    "get_next_ticket_number",
-    "mark_ticket_deleted",
-    "process_ticket_message",
-    "register_escalation_event",
-    "register_ticket_panel",
-    "remove_ticket_panel",
-    "reopen_ticket",
-    "set_staff_availability",
-    "set_ticket_control_message",
-    "set_ticket_form",
-    "set_ticket_label",
-    "set_ticket_priority",
-    "set_ticket_waiting_on",
-    "toggle_ticket_claim",
-    "transfer_ticket_claim"
-])
-
-
-def __getattr__(name):
-    if name in TICKET_DATABASE_EXPORTS:
-        return getattr(_ticket_database, name)
-    raise AttributeError(name)
-
-
 
 
 async def setup_database():
@@ -1183,6 +1142,44 @@ async def increment_user_activity(
                 "user_stats",
                 (f"Guild: {gid}, User: {user_id}, Bad Word: True"),
             )
+
+
+async def flush_user_activity(entries):
+    rows = []
+    for (guild_id, user_id), counts in entries.items():
+        tz = pytz.timezone(config.get_timezone(guild_id))
+        rows.append(
+            (
+                int(guild_id),
+                int(user_id),
+                int(counts["messages"]),
+                int(counts["bad_words"]),
+                datetime.now(tz).strftime("%d/%m/%Y - %H:%M"),
+            )
+        )
+    if not rows:
+        return 0
+    async with aiosqlite.connect(config.DATABASE) as db:
+        await db.executemany(
+            """
+            INSERT INTO user_stats (
+                guild_id,
+                user_id,
+                message_count,
+                bad_word_count,
+                last_active
+            )
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, user_id)
+            DO UPDATE SET
+                message_count = message_count + excluded.message_count,
+                bad_word_count = bad_word_count + excluded.bad_word_count,
+                last_active = excluded.last_active
+        """,
+            rows,
+        )
+        await db.commit()
+    return len(rows)
 
 
 async def get_user_stats(user_id: int, guild_id: int):
