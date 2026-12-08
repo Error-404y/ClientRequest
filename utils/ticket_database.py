@@ -18,11 +18,7 @@ async def create_ticket_record(
     form_response=None,
 ):
 
-    ticket_uuid = str(uuid_lib.uuid4()).strip()
-
-    if not ticket_uuid:
-        raise RuntimeError("Failed to generate ticket UUID.")
-
+    ticket_uuid = str(uuid_lib.uuid4())
     async with aiosqlite.connect(config.DATABASE) as db:
         while True:
             cursor = await db.execute(
@@ -89,6 +85,7 @@ async def create_ticket_record(
 
     return ticket_uuid
 
+
 async def get_open_ticket_for_user(guild_id, user_id, application=None):
     async with aiosqlite.connect(config.DATABASE) as db:
         if application is None:
@@ -105,6 +102,7 @@ async def get_open_ticket_for_user(guild_id, user_id, application=None):
     if row is None:
         return None
     return {"channel_id": row[0], "uuid": row[1], "application": row[2]}
+
 
 async def get_latest_closed_ticket_for_user_type(guild_id, user_id, application):
     async with aiosqlite.connect(config.DATABASE) as db:
@@ -124,6 +122,7 @@ async def get_latest_closed_ticket_for_user_type(guild_id, user_id, application)
         "closed_by": row[5],
         "close_reason": row[6],
     }
+
 
 async def close_ticket(
     channel_id, closed_at, closed_by=None, close_reason=None, expected_warned_at=None
@@ -168,6 +167,7 @@ async def close_ticket(
 
     return closed
 
+
 async def reopen_ticket(channel_id, reopened_at=None):
     reopened_at = reopened_at or datetime.now(pytz.utc).isoformat()
 
@@ -199,6 +199,7 @@ async def reopen_ticket(channel_id, reopened_at=None):
     )
     return reopened
 
+
 async def mark_ticket_deleted(channel_id):
     async with aiosqlite.connect(config.DATABASE) as db:
         await db.execute(
@@ -206,6 +207,7 @@ async def mark_ticket_deleted(channel_id):
             (datetime.now(pytz.utc).isoformat(), channel_id),
         )
         await db.commit()
+
 
 async def get_ticket_owner(channel_id):
 
@@ -222,6 +224,7 @@ async def get_ticket_owner(channel_id):
         result = await cursor.fetchone()
 
     return result[0] if result else None
+
 
 async def get_next_ticket_number(guild_id):
     config.get_guild_config(guild_id)
@@ -249,6 +252,7 @@ async def get_next_ticket_number(guild_id):
             )
         await db.commit()
     return number
+
 
 async def toggle_ticket_claim(channel_id, user_id, changed_at, cooldown_seconds=3):
     changed_time = datetime.fromisoformat(changed_at)
@@ -303,6 +307,7 @@ async def toggle_ticket_claim(channel_id, user_id, changed_at, cooldown_seconds=
         await db.commit()
     return result
 
+
 async def transfer_ticket_claim(channel_id, transferred_by, target_id, changed_at):
     async with aiosqlite.connect(config.DATABASE) as db:
         await db.execute("BEGIN IMMEDIATE")
@@ -340,6 +345,7 @@ async def transfer_ticket_claim(channel_id, transferred_by, target_id, changed_a
         "transferred_by": int(transferred_by),
     }
 
+
 async def set_ticket_waiting_on(channel_id, waiting_on, changed_at=None):
     value = str(waiting_on).lower()
     if value not in {"user", "staff"}:
@@ -352,6 +358,7 @@ async def set_ticket_waiting_on(channel_id, waiting_on, changed_at=None):
         )
         await db.commit()
     return cursor.rowcount == 1
+
 
 async def process_ticket_message(channel_id, author_id, staff_message, changed_at):
     async with aiosqlite.connect(config.DATABASE) as db:
@@ -411,6 +418,7 @@ async def process_ticket_message(channel_id, author_id, staff_message, changed_a
         "auto_claimed": auto_claimed,
     }
 
+
 async def set_ticket_control_message(channel_id, message_id):
     async with aiosqlite.connect(config.DATABASE) as db:
         await db.execute(
@@ -418,6 +426,7 @@ async def set_ticket_control_message(channel_id, message_id):
             (int(message_id), int(channel_id)),
         )
         await db.commit()
+
 
 async def get_ticket_controls(after_id=0, limit=None):
     async with aiosqlite.connect(config.DATABASE) as db:
@@ -445,6 +454,7 @@ async def get_ticket_controls(after_id=0, limit=None):
         for row in rows
     ]
 
+
 async def auto_assign_ticket(channel_id, guild_id, candidate_ids, claimed_at):
     candidates = sorted({int(user_id) for user_id in candidate_ids})
     if not candidates:
@@ -466,6 +476,7 @@ async def auto_assign_ticket(channel_id, guild_id, candidate_ids, claimed_at):
         )
         await db.commit()
     return selected if cursor.rowcount == 1 else None
+
 
 async def get_ticket_record(channel_id):
 
@@ -527,6 +538,7 @@ async def get_ticket_record(channel_id):
         "waiting_changed_at": row[19],
     }
 
+
 async def set_ticket_priority(channel_id, priority):
 
     async with aiosqlite.connect(config.DATABASE) as db:
@@ -549,6 +561,7 @@ async def set_ticket_priority(channel_id, priority):
     )
     return updated
 
+
 async def set_ticket_label(channel_id, label):
     async with aiosqlite.connect(config.DATABASE) as db:
         cursor = await db.execute(
@@ -564,6 +577,7 @@ async def set_ticket_label(channel_id, label):
     )
     return updated
 
+
 async def set_staff_availability(guild_id, user_id, status, updated_at):
     async with aiosqlite.connect(config.DATABASE) as db:
         await db.execute(
@@ -577,6 +591,7 @@ async def set_staff_availability(guild_id, user_id, status, updated_at):
         f"Guild: {guild_id}, User: {user_id}, Status: {status}",
     )
 
+
 async def get_staff_availability(guild_id):
     async with aiosqlite.connect(config.DATABASE) as db:
         cursor = await db.execute(
@@ -586,6 +601,7 @@ async def get_staff_availability(guild_id):
         rows = await cursor.fetchall()
     return [{"user_id": row[0], "status": row[1], "updated_at": row[2]} for row in rows]
 
+
 async def register_ticket_panel(guild_id, channel_id, message_id, created_at):
     async with aiosqlite.connect(config.DATABASE) as db:
         await db.execute(
@@ -593,6 +609,7 @@ async def register_ticket_panel(guild_id, channel_id, message_id, created_at):
             (guild_id, channel_id, message_id, created_at),
         )
         await db.commit()
+
 
 async def get_ticket_panels(guild_id):
     async with aiosqlite.connect(config.DATABASE) as db:
@@ -603,6 +620,7 @@ async def get_ticket_panels(guild_id):
         rows = await cursor.fetchall()
     return [{"channel_id": row[0], "message_id": row[1]} for row in rows]
 
+
 async def remove_ticket_panel(guild_id, message_id):
     async with aiosqlite.connect(config.DATABASE) as db:
         await db.execute(
@@ -610,6 +628,104 @@ async def remove_ticket_panel(guild_id, message_id):
             (guild_id, message_id),
         )
         await db.commit()
+
+
+async def get_open_tickets():
+    async with aiosqlite.connect(config.DATABASE) as db:
+        cursor = await db.execute(
+            "SELECT channel_id, guild_id, user_id, created_at, priority, waiting_on, waiting_changed_at, warned_inactive, warned_at FROM tickets WHERE status='open' ORDER BY guild_id, id"
+        )
+        rows = await cursor.fetchall()
+    return [
+        {
+            "channel_id": row[0],
+            "guild_id": row[1],
+            "user_id": row[2],
+            "created_at": row[3],
+            "priority": row[4],
+            "waiting_on": row[5] or "staff",
+            "waiting_changed_at": row[6],
+            "warned_inactive": bool(row[7]),
+            "warned_at": row[8],
+        }
+        for row in rows
+    ]
+
+
+async def mark_ticket_warned(channel_id, warned_at):
+    async with aiosqlite.connect(config.DATABASE) as db:
+        cursor = await db.execute(
+            "UPDATE tickets SET warned_inactive=1, warned_at=? WHERE channel_id=? AND status='open'",
+            (warned_at, int(channel_id)),
+        )
+        await db.commit()
+    return cursor.rowcount == 1
+
+
+def average_seconds(rows):
+    durations = []
+    for started_at, ended_at in rows:
+        try:
+            duration = (
+                datetime.fromisoformat(ended_at) - datetime.fromisoformat(started_at)
+            ).total_seconds()
+        except (TypeError, ValueError):
+            continue
+        if duration >= 0:
+            durations.append(duration)
+    return sum(durations) / len(durations) if durations else None
+
+
+async def get_staff_metrics(guild_id, user_id):
+    async with aiosqlite.connect(config.DATABASE) as db:
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM tickets WHERE claimed_by=? AND guild_id=?",
+            (int(user_id), int(guild_id)),
+        )
+        assigned = (await cursor.fetchone())[0]
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM tickets WHERE claimed_by=? AND guild_id=? AND status='open'",
+            (int(user_id), int(guild_id)),
+        )
+        open_count = (await cursor.fetchone())[0]
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM tickets WHERE closed_by=? AND guild_id=?",
+            (int(user_id), int(guild_id)),
+        )
+        closed = (await cursor.fetchone())[0]
+        cursor = await db.execute(
+            "SELECT created_at, claimed_at FROM tickets WHERE claimed_by=? AND claimed_at IS NOT NULL AND guild_id=?",
+            (int(user_id), int(guild_id)),
+        )
+        claim_rows = await cursor.fetchall()
+        cursor = await db.execute(
+            "SELECT claimed_at, closed_at FROM tickets WHERE claimed_by=? AND claimed_at IS NOT NULL AND closed_at IS NOT NULL AND guild_id=?",
+            (int(user_id), int(guild_id)),
+        )
+        resolution_rows = await cursor.fetchall()
+    return {
+        "assigned": assigned,
+        "open": open_count,
+        "closed": closed,
+        "average_claim_seconds": average_seconds(claim_rows),
+        "average_resolution_seconds": average_seconds(resolution_rows),
+    }
+
+
+async def get_leaderboard(guild_id, limit=10):
+    async with aiosqlite.connect(config.DATABASE) as db:
+        cursor = await db.execute(
+            "SELECT claimed_by, COUNT(*) FROM tickets WHERE claimed_by IS NOT NULL AND guild_id=? GROUP BY claimed_by ORDER BY COUNT(*) DESC, claimed_by ASC LIMIT ?",
+            (int(guild_id), int(limit)),
+        )
+        assignments = await cursor.fetchall()
+        cursor = await db.execute(
+            "SELECT closed_by, COUNT(*) FROM tickets WHERE closed_by IS NOT NULL AND guild_id=? GROUP BY closed_by ORDER BY COUNT(*) DESC, closed_by ASC LIMIT ?",
+            (int(guild_id), int(limit)),
+        )
+        closures = await cursor.fetchall()
+    return {"assignments": assignments, "closures": closures}
+
 
 async def register_escalation_event(guild_id, channel_id, event_key, created_at):
     async with aiosqlite.connect(config.DATABASE) as db:
@@ -620,6 +736,7 @@ async def register_escalation_event(guild_id, channel_id, event_key, created_at)
         await db.commit()
         return cursor.rowcount == 1
 
+
 async def escalation_event_exists(guild_id, channel_id, event_key):
     async with aiosqlite.connect(config.DATABASE) as db:
         cursor = await db.execute(
@@ -627,6 +744,16 @@ async def escalation_event_exists(guild_id, channel_id, event_key):
             (guild_id, channel_id, event_key),
         )
         return await cursor.fetchone() is not None
+
+
+async def remove_escalation_event(guild_id, channel_id, event_key):
+    async with aiosqlite.connect(config.DATABASE) as db:
+        await db.execute(
+            "DELETE FROM escalation_events WHERE guild_id=? AND channel_id=? AND event_key=?",
+            (guild_id, channel_id, event_key),
+        )
+        await db.commit()
+
 
 async def set_ticket_form(guild_id, ticket_type, questions, updated_by, updated_at):
     normalized_type = " ".join(str(ticket_type).split())
@@ -643,6 +770,7 @@ async def set_ticket_form(guild_id, ticket_type, questions, updated_by, updated_
         )
         await db.commit()
 
+
 async def get_ticket_form(guild_id, ticket_type):
     async with aiosqlite.connect(config.DATABASE) as db:
         cursor = await db.execute(
@@ -657,6 +785,7 @@ async def get_ticket_form(guild_id, ticket_type):
         "updated_by": row[1],
         "updated_at": row[2],
     }
+
 
 async def get_ticket_forms(guild_id):
     async with aiosqlite.connect(config.DATABASE) as db:
@@ -675,6 +804,7 @@ async def get_ticket_forms(guild_id):
         for row in rows
     ]
 
+
 async def delete_ticket_form(guild_id, ticket_type):
     async with aiosqlite.connect(config.DATABASE) as db:
         cursor = await db.execute(
@@ -684,3 +814,13 @@ async def delete_ticket_form(guild_id, ticket_type):
         await db.commit()
     return cursor.rowcount == 1
 
+
+async def count_open_tickets(guild_id=None):
+    query = "SELECT COUNT(*) FROM tickets WHERE status='open'"
+    params = ()
+    if guild_id is not None:
+        query += " AND guild_id=?"
+        params = (int(guild_id),)
+    async with aiosqlite.connect(config.DATABASE) as db:
+        cursor = await db.execute(query, params)
+        return (await cursor.fetchone())[0]

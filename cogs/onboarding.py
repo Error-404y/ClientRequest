@@ -8,20 +8,22 @@ from discord.ext import commands
 import config
 from utils.database import (
     add_setup_admin,
-    get_staff_availability,
-    get_ticket_panels,
     purge_guild_data,
-    register_ticket_panel,
     remove_setup_admin,
-    remove_ticket_panel,
     reset_guild_settings,
     save_guild_settings,
 )
+from utils.embeds import build, estimate_response_time, icon_url, ticket_panel
 from utils.embeds import error as error_embed
-from utils.embeds import estimate_response_time, ticket_panel
 from utils.embeds import success as success_embed
 from utils.logger import log_exception, log_interaction
 from utils.permissions import can_manage_setup_admins, can_setup, is_staff
+from utils.ticket_database import (
+    get_staff_availability,
+    get_ticket_panels,
+    register_ticket_panel,
+    remove_ticket_panel,
+)
 from views.base import ReliableView
 from views.dropdown import TicketPanel
 
@@ -115,378 +117,279 @@ def resource_report(guild, settings):
     return issues
 
 
+def resource_links():
+    return " | ".join(
+        f"[{label}]({url})"
+        for label, url in (
+            ("Support Server", config.SUPPORT_SERVER_URL),
+            ("Privacy Policy", config.PRIVACY_POLICY_URL),
+            ("Terms of Service", config.TERMS_OF_SERVICE_URL),
+        )
+        if url
+    )
+
+
 def welcome_embed(guild):
-    embed = discord.Embed(
-        title=f"Welcome to {config.BOT_NAME} | Let Us Get Your Server Ready",
-        description=(
-            f"Thank you for adding **{config.BOT_NAME}** to **{guild.name}**. "
-            "The bot provides private support tickets, staff workflows, moderation "
-            "tools and server protection while keeping every server's information "
-            "completely separated. This guide will help you get started."
+    return build(
+        f"Welcome to {config.BOT_NAME}",
+        f"Private support tickets, staff tools and moderation for **{guild.name}**.",
+        fields=(
+            (
+                "Get Started",
+                "1. Run `/setup start` and choose your staff role.\n"
+                "2. Check the new `#ticket` panel and set your ticket types.\n"
+                "3. Run `/doctorz scan` to confirm the setup.",
+                False,
+            ),
+            (
+                "What You Get",
+                "Members open tickets from `#ticket`. Staff claim, label, transfer and "
+                "close them with transcripts. Moderation actions get case IDs, optional "
+                "senior approval and private appeals.",
+                False,
+            ),
+            (
+                "Who Can Configure",
+                "The server owner, administrators and members added with `/add admin`.",
+                False,
+            ),
+            ("Links", resource_links(), False),
         ),
-        color=0x5865F2,
-        timestamp=discord.utils.utcnow(),
+        footer="Run /help for every command",
+        thumbnail=icon_url(guild),
     )
-    embed.add_field(
-        name="Get Started in Three Steps",
-        value=(
-            "**1.** Run `/setup start` and choose your staff role.\n"
-            "**2.** Review the created ticket channels and select your ticket types.\n"
-            "**3.** Run `/doctorz scan` to confirm that the configuration is ready."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="What the Setup Creates",
-        value=(
-            "The guided setup creates a `ticket-system` category with a `#ticket` "
-            "panel, private ticket channels, an archive category and a protected "
-            "logging channel. You can use an existing staff role or let the bot "
-            "create one for you."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="How Members Request Support",
-        value=(
-            "Members open `#ticket`, select a request type and complete its form. "
-            "The bot then creates a private channel visible only to the member and "
-            "authorized staff. No slash command is required to create a ticket."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="How the Ticket Team Works",
-        value=(
-            "Staff can claim or unclaim tickets, apply labels, publish updates and "
-            "close requests with complete audit records and transcripts. "
-            "Availability and optional automatic assignment help distribute new "
-            "tickets fairly."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="Moderation, Safety and Appeals",
-        value=(
-            "Moderation actions receive traceable UUIDs. Server owners can require "
-            "senior approval, staff can review server-specific risk information, "
-            "and members can privately appeal eligible warnings, timeouts or bans. "
-            "Native Discord AutoMod protection is available through `/automodz setup`."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="Who Can Configure the Bot",
-        value=(
-            "The server owner, Discord administrators and delegated setup "
-            "administrators can manage configuration. Only the server owner can "
-            "grant or remove delegated setup access with `/add admin` and `/remove admin`."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="Customize Everything Later",
-        value=(
-            "Use `/setup tickets` for custom request types, `/ticketformz configure` "
-            "for intake questions, `/setup autoassign` for ticket distribution and "
-            "`/approvalz configure` for senior-review policies. Existing ticket "
-            "types and approval rules can be changed whenever your server needs evolve."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="Privacy and Server Isolation",
-        value=(
-            "Tickets, moderation records, forms, approvals and appeals are always "
-            "scoped to this server. Information from one server is never displayed "
-            "or used inside another server."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="Need Guidance",
-        value=(
-            "Run `/help` to open the interactive Help Center. It separates member, "
-            "ticket, moderation, approval, AutoMod and setup commands into clear categories."
-        ),
-        inline=False,
-    )
-    links = []
-    if config.SUPPORT_SERVER_URL:
-        links.append(f"[Support Server]({config.SUPPORT_SERVER_URL})")
-    if config.PRIVACY_POLICY_URL:
-        links.append(f"[Privacy Policy]({config.PRIVACY_POLICY_URL})")
-    if config.TERMS_OF_SERVICE_URL:
-        links.append(f"[Terms of Service]({config.TERMS_OF_SERVICE_URL})")
-    if links:
-        embed.add_field(name="Resources", value=" | ".join(links), inline=False)
-    embed.set_footer(
-        text=f"{config.BOT_NAME} | Start with /setup start | Help is always available with /help"
-    )
-    if guild.icon:
-        embed.set_thumbnail(url=guild.icon.url)
-    return embed
 
 
 HELP_CATEGORIES = (
-    ("overview", "Start Here", "Choose what you want the bot to do"),
-    ("members", "Member Features", "Create requests, use AFK and submit appeals"),
-    ("tickets", "Ticket Workflow", "Configure, claim, organize and close tickets"),
-    ("moderation", "Moderation Workflow", "Apply and track moderation actions"),
-    ("governance", "Reviews and Appeals", "Use approvals, risk review and appeals"),
-    ("automod", "AutoMod Workflow", "Configure and maintain AutoMod through the bot"),
-    ("setup", "Configure the Bot", "Set up, customize, repair and inspect the bot"),
+    ("overview", "Start Here", "The most important workflows"),
+    ("members", "Members", "Tickets, AFK status and appeals"),
+    ("tickets", "Ticket Team", "Claim, organize and close tickets"),
+    ("moderation", "Moderation", "Warn, time out, kick and ban"),
+    ("governance", "Approvals and Appeals", "Senior review, risk levels and appeals"),
+    ("automod", "AutoMod", "Native Discord protection"),
+    ("setup", "Setup", "Configure, repair and inspect the bot"),
 )
-
-
 HELP_WORKFLOWS = {
     "overview": (
         (
-            "Send a Support Request",
-            "Open the bot's `#ticket` panel, select a request type, complete the displayed form and submit it. The bot creates a private ticket and notifies the support team.",
+            "Get Support",
+            "Open the `#ticket` panel, pick a type and answer the form. "
+            "A private channel opens for you and the staff team.",
         ),
         (
-            "Handle a Ticket",
-            "The first staff reply automatically claims an unassigned ticket. Use `/waitingz` to confirm who should reply next, `/transferz` when another staff member should take over, `/labelz` for classification, and the ticket controls to close and archive it.",
+            "Handle Tickets",
+            "Your first reply claims the ticket. Use the buttons to close it and "
+            "`/waitingz`, `/transferz` and `/labelz` to organize it.",
         ),
         (
-            "Moderate a Member",
-            "Run the required moderation command, select the member and provide a reason. The bot validates access, records the action with a UUID and either executes it or sends it for senior approval.",
+            "Moderate",
+            "Use `/warnz`, `/mutez`, `/kickz`, `/banz` or `/unbanz`. Every action gets "
+            "a case ID and can require senior approval.",
         ),
-        (
-            "Review or Appeal an Action",
-            "Senior reviewers use the approval controls sent by the bot. Affected members use `/appealz submit` with their infraction UUID and receive the final decision privately.",
-        ),
-        (
-            "Configure the Bot",
-            "Run `/setup start` for the first configuration. Use the setup, ticket-form, approval and AutoMod categories below whenever you want to change how the bot operates.",
-        ),
-        (
-            "Open a Detailed Guide",
-            "Select a category below. Each page explains the workflow first and then lists the exact commands available for it.",
-        ),
+        ("Configure", "Run `/setup start` once. Pick a category below for all commands."),
     ),
     "members": (
         (
-            "Create a Ticket",
-            "Use the dropdown in the bot's `#ticket` panel. Select the closest request type, answer the custom questions and continue the conversation inside the private channel the bot creates.",
+            "Open a Ticket",
+            "Use the dropdown in `#ticket`. One open ticket per type; a ticket closed "
+            "recently is reopened instead.",
         ),
         (
-            "Set an AFK Status",
-            "Run `/setafkz` and enter a reason. When someone mentions you, the bot explains that you are away. Sending your next message automatically removes the status and shows how long you were AFK.",
+            "AFK Status",
+            "Run `/setafkz` with a reason. Mentions get an away notice until your next message.",
         ),
         (
-            "Submit an Appeal",
-            "Copy the UUID from your warning, timeout or ban notice. Run `/appealz submit`, enter the UUID and explain the request. Use `/appealz view` to check the result or `/appealz details` when staff request more information.",
+            "Appeal an Action",
+            "Run `/appealz submit` with the case ID from your notice. "
+            "Check the result with `/appealz view`.",
         ),
     ),
     "tickets": (
         (
-            "Prepare Ticket Intake",
-            "Set the panel choices with `/setup tickets`. Use `/ticketformz configure` when one ticket type should ask questions before creating its private channel.",
+            "Claim and Organize",
+            "The first staff reply claims a ticket. Claim or unclaim with the buttons, "
+            "hand over with `/transferz`, classify with `/labelz`.",
         ),
         (
-            "Process a Ticket",
-            "The first staff reply automatically claims an unassigned ticket. Staff can still use **Claim** or **Unclaim** manually, use `/transferz` to hand an assigned ticket to another staff member, and use `/labelz` to classify the request.",
+            "Response State",
+            "Member replies set Waiting for Staff, staff replies set Waiting for User. "
+            "Correct it with `/waitingz`. Inactivity closing only applies while waiting "
+            "for the user.",
         ),
         (
-            "Manage Response State",
-            "The bot automatically switches between **Waiting for Staff** after a member reply and **Waiting for User** after a staff reply. Staff can correct the state at any time with `/waitingz`. Inactivity warnings only apply while waiting for the user, while staff escalations only apply while waiting for staff.",
+            "Workload",
+            "Set `/availability`, enable `/setup autoassign`, compare with `/stats` "
+            "and `/leaderboard`.",
         ),
         (
-            "Manage Workload and Updates",
-            "Set your assignment state with `/availability`. Owners can enable `/setup autoassign`. Use `/updatez` to publish a structured service update through the configured ticket panel.",
-        ),
-        (
-            "Finish a Ticket",
-            "Use the ticket controls to close it with a reason. The bot records who closed it, generates the transcript, notifies the member and preserves the configured archive workflow.",
+            "Close",
+            "Close with a reason from the ticket buttons. The transcript is archived "
+            "and the member is notified.",
         ),
     ),
     "moderation": (
         (
             "Apply an Action",
-            "Use `/warnz`, `/mutez`, `/kickz`, `/banz` or `/unbanz`. Select the target and enter a clear reason. For `/mutez`, provide the duration and choose seconds, minutes or hours.",
+            "Pick the member and give a reason. `/mutez` also takes a duration. "
+            "Bans, kicks and unbans ask for confirmation.",
         ),
         (
-            "Track the Result",
-            "The bot creates a UUID for recorded actions. Use `/findz` for a specific UUID, `/historyz` for a member's history and `/infraction` for a detailed record.",
+            "Track Cases",
+            "`/historyz` shows a member's record. `/infraction` looks up one case or "
+            "ticket ID and can remove a case.",
         ),
         (
-            "Remove a Record",
-            "Use `/warnremovez` to remove a warning or the protected infraction-removal workflow for another eligible record. If senior approval is enabled, the bot waits for review before changing the record.",
+            "Remove Warnings",
+            "`/warnremovez` removes one or all warnings. Senior approval is awaited "
+            "when enabled.",
         ),
     ),
     "governance": (
         (
-            "Configure Senior Approval",
-            "The server owner runs `/approvalz configure`, selects an action, enables review, chooses the senior role and private channel, then sets the required independent approvals and expiration time.",
+            "Senior Approval",
+            "The owner sets rules with `/approvalz configure`. Reviewers approve, deny "
+            "or request details on the queued message. `/approvalz pending` lists "
+            "open requests.",
         ),
         (
-            "Review a Pending Action",
-            "Open the approval message and choose **Approve**, **Request Details** or **Deny**. Use `/approvalz pending` for the open queue. Requesters return missing information with `/approvalz details`.",
+            "Risk Review",
+            "`/riskz user` and `/riskz server` rate members from 1 to 5 as a review "
+            "aid. Nothing is punished automatically.",
         ),
         (
-            "Review Member Risk",
-            "Use `/riskz user` for one member or `/riskz server` for the current ranking. The result is a review aid from level 1 to 5 and never applies a punishment automatically.",
-        ),
-        (
-            "Process an Appeal",
-            "Members submit eligible actions with `/appealz submit`. Staff use `/appealz pending`, inspect the UUID and complete `/appealz review` to accept, deny or request details. Accepted actions are reversed when supported.",
+            "Appeals",
+            "Staff work through `/appealz pending` and decide with `/appealz review`. "
+            "Accepted actions are reversed when possible.",
         ),
     ),
     "automod": (
         (
-            "Create or Adopt Protection",
-            "Run `/automodz setup` and choose the private alert channel. The bot creates missing managed rules and safely reuses compatible rules that already exist.",
+            "Set Up",
+            "`/automodz setup` creates the managed rules and picks the alert channel. "
+            "Compatible existing rules are reused.",
         ),
         (
-            "Inspect and Control Rules",
-            "Use `/automodz status` to see the managed protection. `/automodz enable` and `/automodz disable` control all managed rules without deleting their configuration.",
+            "Control",
+            "`/automodz status`, `/automodz enable` and `/automodz disable` manage "
+            "all rules at once.",
         ),
         (
-            "Maintain Keywords and Exemptions",
-            "Use `/automodz addword` or `/automodz removeword` for the protected keyword list. Use `/automodz exemptrole` and `/automodz exemptchannel` when trusted locations need an exception.",
+            "Keywords and Exemptions",
+            "`/automodz addword` and `/automodz removeword` manage the keyword list. "
+            "`/automodz exemptrole` and `/automodz exemptchannel` add exceptions.",
         ),
     ),
     "setup": (
         (
-            "First Configuration",
-            "Run `/setup start`, select the staff role and provide the initial ticket types. The bot creates or reuses its categories, panel, archive and logging resources, then publishes the ticket panel.",
+            "First Setup",
+            "`/setup start` creates the ticket category, panel, archive and log "
+            "channel and publishes the panel.",
         ),
         (
-            "Change the Configuration",
-            "Use `/setup staff`, `/setup tickets` and `/setup autoassign` for normal changes. Only the server owner can delegate setup access with `/add admin` or remove it with `/remove admin`.",
+            "Changes",
+            "`/setup staff`, `/setup tickets` and `/setup autoassign`. Only the owner "
+            "can `/add admin` or `/remove admin`.",
         ),
         (
-            "Verify or Repair",
-            "Use `/setup status` for a quick configuration view. Run `/doctorz scan` for a deeper inspection or `/doctorz repair` to safely restore bot-managed resources without deleting tickets or moderation records.",
+            "Check and Repair",
+            "`/setup status` for a quick view, `/doctorz scan` or `/doctorz repair` "
+            "for a deeper check.",
         ),
         (
-            "Inspect Bot Health",
-            "Use `/healthz` for the current operational summary, `/debuglive` for live runtime metrics, `/debugz` for a complete diagnostic and `/debugerror` with an error reference when one operation needs investigation.",
+            "Bot Health",
+            "`/healthz` for the summary, `/debugz` for a full diagnostic, "
+            "`/debugerror` for one error reference.",
         ),
     ),
 }
+MEMBER_COMMANDS = {
+    "help",
+    "invite",
+    "privacy",
+    "setafkz",
+    "appealz submit",
+    "appealz view",
+    "appealz details",
+}
+COMMAND_CATEGORIES = {
+    "availability": "tickets",
+    "availabilitylist": "tickets",
+    "leaderboard": "tickets",
+    "labelz": "tickets",
+    "stats": "tickets",
+    "transferz": "tickets",
+    "waitingz": "tickets",
+    "ticketformz": "tickets",
+    "updatez": "tickets",
+    "banz": "moderation",
+    "unbanz": "moderation",
+    "kickz": "moderation",
+    "warnz": "moderation",
+    "warnremovez": "moderation",
+    "historyz": "moderation",
+    "infraction": "moderation",
+    "mutez": "moderation",
+    "approvalz": "governance",
+    "appealz": "governance",
+    "riskz": "governance",
+    "automodz": "automod",
+}
+HIDDEN_COMMANDS = {"bbmaja", "bbmajaubb"}
 
 
 def help_category_for(command_name):
     qualified = str(command_name).strip().casefold()
-    if qualified in {
-        "help",
-        "invite",
-        "privacy",
-        "setafkz",
-        "appealz submit",
-        "appealz view",
-        "appealz details",
-    }:
+    if qualified in MEMBER_COMMANDS:
         return "members"
-    root = qualified.split(" ", 1)[0]
-    if root in {
-        "availability",
-        "availabilitylist",
-        "leaderboard",
-        "labelz",
-        "stats",
-        "transferz",
-        "waitingz",
-        "ticketformz",
-        "updatez",
-    }:
-        return "tickets"
-    if root in {
-        "banz",
-        "unbanz",
-        "kickz",
-        "warnz",
-        "warnremovez",
-        "historyz",
-        "infraction",
-        "mutez",
-        "findz",
-    }:
-        return "moderation"
-    if root in {"approvalz", "appealz", "riskz"}:
-        return "governance"
-    if root == "automodz":
-        return "automod"
-    return "setup"
+    return COMMAND_CATEGORIES.get(qualified.split(" ", 1)[0], "setup")
+
+
+def help_commands(bot, category=None):
+    found = [
+        command
+        for command in bot.tree.walk_commands()
+        if not isinstance(command, app_commands.Group)
+        and command.qualified_name not in HIDDEN_COMMANDS
+        and (category is None or help_category_for(command.qualified_name) == category)
+    ]
+    return sorted(found, key=lambda command: command.qualified_name.casefold())
 
 
 def help_command_sections(bot, category, maximum=950):
-    lines = []
-    for command in bot.tree.walk_commands():
-        if command.qualified_name in {"bbmaja", "bbmajaubb"}:
-            continue
-        if isinstance(command, app_commands.Group):
-            continue
-        if help_category_for(command.qualified_name) != category:
-            continue
-        lines.append(f"`/{command.qualified_name}`\n{command.description}")
-    lines.sort(key=str.casefold)
     sections = []
     current = []
-    current_length = 0
-    for line in lines:
-        added = len(line) + (2 if current else 0)
-        if current and current_length + added > maximum:
-            sections.append("\n\n".join(current))
+    length = 0
+    for command in help_commands(bot, category):
+        line = f"`/{command.qualified_name}` {command.description}"
+        if current and length + len(line) + 1 > maximum:
+            sections.append("\n".join(current))
             current = []
-            current_length = 0
+            length = 0
         current.append(line)
-        current_length += added
+        length += len(line) + 1
     if current:
-        sections.append("\n\n".join(current))
+        sections.append("\n".join(current))
     return sections
 
 
 def help_center_embed(bot, category, guild=None):
-    category_details = {
-        key: (title, description) for key, title, description in HELP_CATEGORIES
-    }
-    title, description = category_details.get(category, category_details["overview"])
-    leaf_commands = [
-        command
-        for command in bot.tree.walk_commands()
-        if not isinstance(command, app_commands.Group)
-        and command.qualified_name not in {"bbmaja", "bbmajaubb"}
-    ]
-    embed = discord.Embed(
-        title=f"{config.BOT_NAME} Help Center | {title}",
-        description=description,
-        color=0x5865F2,
-        timestamp=discord.utils.utcnow(),
-    )
-    selected_category = category if category in HELP_WORKFLOWS else "overview"
-    for field_name, field_value in HELP_WORKFLOWS[selected_category]:
-        embed.add_field(name=field_name, value=field_value, inline=False)
-    if selected_category != "overview":
-        sections = help_command_sections(bot, category)
+    details = {key: (title, description) for key, title, description in HELP_CATEGORIES}
+    category = category if category in HELP_WORKFLOWS else "overview"
+    title, description = details[category]
+    fields = [(name, value, False) for name, value in HELP_WORKFLOWS[category]]
+    if category != "overview":
+        sections = help_command_sections(bot, category) or ["No commands in this category."]
         for index, section in enumerate(sections, 1):
-            field_name = (
-                "Commands Used in This Workflow"
-                if index == 1
-                else f"Additional Commands {index}"
-            )
-            embed.add_field(name=field_name, value=section, inline=False)
-        if not sections:
-            embed.add_field(
-                name="Commands",
-                value="No commands are currently registered in this category.",
-                inline=False,
-            )
+            fields.append(("Commands" if index == 1 else f"Commands {index}", section, False))
     if config.SUPPORT_SERVER_URL:
-        embed.add_field(
-            name="Support",
-            value=f"[Open the official support server]({config.SUPPORT_SERVER_URL})",
-            inline=False,
-        )
-    embed.set_footer(
-        text=f"{config.BOT_NAME} | {len(leaf_commands)} Slash Commands | Select a category below"
+        fields.append(("Support", f"[Support server]({config.SUPPORT_SERVER_URL})", False))
+    return build(
+        f"Help | {title}",
+        description,
+        fields=fields,
+        footer=f"{len(help_commands(bot))} slash commands | Pick a category below",
+        thumbnail=icon_url(guild),
     )
-    if guild and guild.icon:
-        embed.set_thumbnail(url=guild.icon.url)
-    return embed
 
 
 class HelpCategorySelect(discord.ui.Select):
@@ -543,7 +446,7 @@ class ResetSetupView(ReliableView):
         if interaction.user.id != self.requester_id:
             await interaction.response.send_message(
                 embed=error_embed(
-                    "Only the administrator who requested this reset can confirm it."
+                    "Only the requester can confirm this reset."
                 ),
                 ephemeral=True,
             )
@@ -554,7 +457,7 @@ class ResetSetupView(ReliableView):
         await interaction.response.edit_message(
             content=None,
             embed=success_embed(
-                "The bot configuration has been reset. Existing Discord channels were retained. Run `/setup start` to configure the server again."
+                "Configuration reset. Channels were kept. Run `/setup start` to configure again."
             ),
             view=self,
         )
@@ -564,7 +467,7 @@ class ResetSetupView(ReliableView):
         if interaction.user.id != self.requester_id:
             await interaction.response.send_message(
                 embed=error_embed(
-                    "Only the administrator who requested this reset can cancel it."
+                    "Only the requester can cancel this reset."
                 ),
                 ephemeral=True,
             )
@@ -688,7 +591,7 @@ class Onboarding(commands.Cog):
         if not can_setup(interaction.user):
             await interaction.response.send_message(
                 embed=error_embed(
-                    "Setup access is limited to the server owner, Discord administrators, and delegated setup administrators."
+                    "Setup commands are limited to the server owner, administrators and delegated setup admins."
                 ),
                 ephemeral=True,
             )
@@ -1539,7 +1442,7 @@ class Onboarding(commands.Cog):
             return
         embed = discord.Embed(
             title="Confirm Configuration Reset",
-            description="This removes the stored server configuration and registered panel records. Existing Discord channels and ticket history will remain untouched.",
+            description="This clears the stored configuration and panel records. Channels and ticket history stay untouched.",
             color=0xED4245,
         )
         await interaction.response.send_message(
@@ -1558,15 +1461,12 @@ class Onboarding(commands.Cog):
             view=HelpCenterView(interaction.user.id),
         )
 
-    @app_commands.command(
-        name="invite",
-        description="Get the official bot installation link and permission summary",
-    )
+    @app_commands.command(name="invite", description="Get the bot installation link")
     async def invite_command(self, interaction: discord.Interaction):
         client_id = self.bot.user.id if self.bot.user else self.bot.application_id
         if not client_id:
             await interaction.response.send_message(
-                embed=error_embed("The installation link is temporarily unavailable."),
+                embed=error_embed("The installation link is not available right now."),
                 ephemeral=True,
             )
             return
@@ -1575,67 +1475,61 @@ class Onboarding(commands.Cog):
             permissions=public_install_permissions(),
             scopes=("bot", "applications.commands"),
         )
-        embed = discord.Embed(
-            title=f"Install {config.BOT_NAME}",
-            description=f"[Add the bot to your server]({install_url}) and run `/setup start` to complete the configuration.",
-            color=0x5865F2,
+        await interaction.response.send_message(
+            embed=build(
+                f"Install {config.BOT_NAME}",
+                f"[Add the bot to your server]({install_url}), then run `/setup start`.",
+                fields=(
+                    (
+                        "Permissions",
+                        "Channels, roles, embeds, attachments, message history and the "
+                        "moderation actions you enable. Administrator is never requested.",
+                        False,
+                    ),
+                ),
+                footer="Installation",
+                timestamp=False,
+            ),
+            ephemeral=True,
         )
-        embed.add_field(
-            name="Requested Access",
-            value="Ticket channel management, embeds, attachments, message history, staff-role management, and enabled moderation actions.",
-            inline=False,
-        )
-        embed.add_field(
-            name="Security",
-            value="The installation does not request the Administrator permission.",
-            inline=False,
-        )
-        embed.set_footer(text=f"{config.BOT_NAME} | Official Installation")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @app_commands.command(
-        name="privacy", description="View the bot's data and privacy summary"
-    )
+    @app_commands.command(name="privacy", description="Show what data the bot stores")
     async def privacy_command(self, interaction: discord.Interaction):
-        embed = discord.Embed(
-            title="Data and Privacy Summary",
-            description="The bot stores only operational information required to provide ticket and moderation features.",
-            color=0x5865F2,
+        await interaction.response.send_message(
+            embed=build(
+                "Data and Privacy",
+                "The bot stores only what tickets and moderation need, separately for "
+                "each server.",
+                fields=(
+                    (
+                        "Stored",
+                        "Server settings, Discord IDs, ticket records and forms, moderation "
+                        "cases, approvals, appeals, staff availability and error references.",
+                        False,
+                    ),
+                    (
+                        "Ticket Content",
+                        "Messages are read only to build transcripts and detect inactivity.",
+                        False,
+                    ),
+                    (
+                        "Risk Levels",
+                        "Calculated on request from this server's records. "
+                        "They never punish anyone automatically.",
+                        False,
+                    ),
+                    (
+                        "Your Control",
+                        "Administrators can clear the configuration with `/setup reset`.",
+                        False,
+                    ),
+                    ("Links", resource_links(), False),
+                ),
+                footer="Privacy",
+                timestamp=False,
+            ),
+            ephemeral=True,
         )
-        embed.add_field(
-            name="Stored Data",
-            value="Server configuration, Discord IDs, ticket lifecycle and custom-form records, moderation records, approval votes, private appeals, staff availability, and diagnostic references.",
-            inline=False,
-        )
-        embed.add_field(
-            name="Member Risk",
-            value="Risk levels are calculated only when requested from moderation records stored for the current server. They are review aids and never trigger automatic punishment.",
-            inline=False,
-        )
-        embed.add_field(
-            name="Ticket Content",
-            value="Ticket messages are read when generating transcripts or evaluating inactivity. Transcript files are created only as part of ticket operations.",
-            inline=False,
-        )
-        embed.add_field(
-            name="Administrator Control",
-            value="Server administrators can reset configuration with `/setup reset`. A public Privacy Policy and Terms of Service must be linked before App Directory release.",
-            inline=False,
-        )
-        if config.PRIVACY_POLICY_URL:
-            embed.add_field(
-                name="Privacy Policy",
-                value=f"[Read the full Privacy Policy]({config.PRIVACY_POLICY_URL})",
-                inline=False,
-            )
-        if config.TERMS_OF_SERVICE_URL:
-            embed.add_field(
-                name="Terms of Service",
-                value=f"[Read the Terms of Service]({config.TERMS_OF_SERVICE_URL})",
-                inline=False,
-            )
-        embed.set_footer(text=f"{config.BOT_NAME} | Privacy")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 async def setup(bot):

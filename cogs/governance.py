@@ -16,7 +16,6 @@ from utils.database import (
     claim_moderation_appeal,
     complete_moderation_appeal,
     create_moderation_appeal,
-    delete_ticket_form,
     expire_approval_requests,
     fail_stale_appeal_reviews,
     fail_stale_approval_executions,
@@ -28,10 +27,8 @@ from utils.database import (
     get_moderation_appeal,
     get_moderation_appeals,
     get_risk_records,
-    get_ticket_forms,
     remove_infraction_by_uuid,
     set_approval_rule,
-    set_ticket_form,
     vote_approval_request,
 )
 from utils.embeds import error as error_embed
@@ -46,6 +43,7 @@ from utils.governance import (
 )
 from utils.logger import log_exception, log_interaction, log_mod, log_performance
 from utils.permissions import can_setup, is_staff
+from utils.ticket_database import delete_ticket_form, get_ticket_forms, set_ticket_form
 from views.base import ReliableModal
 
 

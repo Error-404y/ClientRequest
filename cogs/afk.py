@@ -5,10 +5,12 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-import config
 from utils.database import get_all_afk_user_ids, process_afk_message, set_afk_status
+from utils.embeds import SUCCESS, build, relative
 from utils.embeds import error as error_embed
 from utils.logger import log_interaction
+
+MENTION_COOLDOWN_SECONDS = 5
 
 
 def afk_duration(set_at, now=None):
@@ -30,31 +32,6 @@ def afk_duration(set_at, now=None):
     return " ".join(parts) or "0s"
 
 
-def english_elapsed(set_at, now=None):
-    now_value = now or datetime.now(timezone.utc)
-    try:
-        started = datetime.fromisoformat(set_at)
-        if started.tzinfo is None:
-            started = started.replace(tzinfo=timezone.utc)
-    except (TypeError, ValueError):
-        return "recently"
-    seconds = max(
-        0, int((now_value - started.astimezone(timezone.utc)).total_seconds())
-    )
-    if seconds < 10:
-        return "just now"
-    if seconds < 60:
-        return f"{seconds} seconds ago"
-    minutes = seconds // 60
-    if minutes < 60:
-        return f"{minutes} minute{'s' if minutes != 1 else ''} ago"
-    hours = minutes // 60
-    if hours < 24:
-        return f"{hours} hour{'s' if hours != 1 else ''} ago"
-    days = hours // 24
-    return f"{days} day{'s' if days != 1 else ''} ago"
-
-
 class AFK(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -69,52 +46,51 @@ class AFK(commands.Cog):
         self.afk_users = await get_all_afk_user_ids()
         self.afk_cache_loaded = True
 
-    @app_commands.command(name="setafkz", description="Set your server AFK status")
-    @app_commands.describe(reason="Why you are currently away")
+    @app_commands.command(name="setafkz", description="Set your AFK status for this server")
+    @app_commands.describe(reason="Why you are away")
     async def setafkz(
-        self,
-        interaction: discord.Interaction,
-        reason: app_commands.Range[str, 2, 300],
+        self, interaction: discord.Interaction, reason: app_commands.Range[str, 2, 300]
     ):
         if interaction.guild is None:
             await interaction.response.send_message(
-                embed=error_embed("This command can only be used inside a server."),
+                embed=error_embed("This command only works inside a server."),
                 ephemeral=True,
             )
             return
         clean_reason = " ".join(reason.split())
-        set_at = discord.utils.utcnow().isoformat()
         await set_afk_status(
-            interaction.guild.id, interaction.user.id, clean_reason, set_at
+            interaction.guild.id,
+            interaction.user.id,
+            clean_reason,
+            discord.utils.utcnow().isoformat(),
         )
         self.afk_users.add((interaction.guild.id, interaction.user.id))
         log_interaction(
-            interaction.user,
-            "setafkz",
-            interaction.channel,
-            details=f"Reason: {clean_reason}",
+            interaction.user, "setafkz", interaction.channel, details=f"Reason: {clean_reason}"
         )
-        embed = discord.Embed(
-            title="AFK Status Activated",
-            description="Your AFK status is now active for this server.",
-            color=discord.Color.blurple(),
-            timestamp=discord.utils.utcnow(),
+        await interaction.response.send_message(
+            embed=build(
+                "AFK Enabled",
+                f"{interaction.user.mention} is now AFK. The status clears with your next message.",
+                fields=(("Reason", clean_reason, False),),
+                footer="AFK",
+                thumbnail=interaction.user.display_avatar.url,
+            )
         )
-        embed.add_field(
-            name="User",
-            value=f"{interaction.user.mention}\n`{interaction.user.id}`",
-            inline=True,
-        )
-        embed.add_field(name="Status", value="AFK", inline=True)
-        embed.add_field(name="Reason", value=clean_reason, inline=False)
-        embed.add_field(
-            name="Automatic Removal",
-            value="Your AFK status will be removed when you send your next message in this server.",
-            inline=False,
-        )
-        embed.set_thumbnail(url=interaction.user.display_avatar.url)
-        embed.set_footer(text=f"{config.BOT_NAME} | Presence Status")
-        await interaction.response.send_message(embed=embed)
+
+    def cooldown_passed(self, message, user_id):
+        key = (message.guild.id, message.channel.id, message.author.id, user_id)
+        now = monotonic()
+        if now - self.mention_cooldowns.get(key, 0) < MENTION_COOLDOWN_SECONDS:
+            return False
+        self.mention_cooldowns[key] = now
+        if len(self.mention_cooldowns) > 5000:
+            self.mention_cooldowns = {
+                key: value
+                for key, value in self.mention_cooldowns.items()
+                if now - value < 300
+            }
+        return True
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
@@ -130,8 +106,7 @@ class AFK(commands.Cog):
             self.afk_cache_loaded
             and author_key not in self.afk_users
             and not any(
-                (message.guild.id, user_id) in self.afk_users
-                for user_id in mentioned_ids
+                (message.guild.id, user_id) in self.afk_users for user_id in mentioned_ids
             )
         ):
             return
@@ -141,70 +116,37 @@ class AFK(commands.Cog):
         if removed:
             self.afk_users.discard(author_key)
             now = discord.utils.utcnow()
-            embed = discord.Embed(
-                title=f"Welcome back, {message.author.name}",
-                description=(
-                    f"You were AFK for **{afk_duration(removed['set_at'], now)}**.\n"
-                    "Your AFK status has been cleared."
-                ),
-                color=discord.Color.green(),
-                timestamp=now,
-            )
-            embed.set_footer(text=f"{config.BOT_NAME} | Presence Status")
             await message.channel.send(
-                embed=embed,
+                embed=build(
+                    f"Welcome back, {message.author.name}",
+                    f"You were AFK for **{afk_duration(removed['set_at'], now)}**.",
+                    color=SUCCESS,
+                    footer="AFK",
+                ),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        if not records:
+        active = [
+            record
+            for record in records
+            if self.cooldown_passed(message, record["user_id"])
+        ]
+        if not active:
             return
-        now_counter = monotonic()
-        active_records = []
-        for record in records:
-            key = (
-                message.guild.id,
-                message.channel.id,
-                message.author.id,
-                record["user_id"],
-            )
-            if now_counter - self.mention_cooldowns.get(key, 0) < 5:
-                continue
-            self.mention_cooldowns[key] = now_counter
-            active_records.append(record)
-        if not active_records:
-            return
-        if len(self.mention_cooldowns) > 5000:
-            self.mention_cooldowns = {
-                key: value
-                for key, value in self.mention_cooldowns.items()
-                if now_counter - value < 300
-            }
         embeds = []
-        for record in active_records[:10]:
+        for record in active[:10]:
             member = message.guild.get_member(record["user_id"])
-            display = member.mention if member else f"User `{record['user_id']}`"
-            embed = discord.Embed(
-                title="AFK Status",
-                description=(
-                    f"{message.author.mention}, {display} is currently **AFK**."
-                ),
-                color=discord.Color.blurple(),
-                timestamp=discord.utils.utcnow(),
+            name = member.mention if member else f"<@{record['user_id']}>"
+            embeds.append(
+                build(
+                    "AFK",
+                    f"{name} is away since {relative(record['set_at'])}.",
+                    fields=(("Reason", record["reason"], False),),
+                    footer="AFK",
+                    timestamp=False,
+                )
             )
-            embed.add_field(
-                name="Reason",
-                value=record["reason"],
-                inline=False,
-            )
-            embed.add_field(
-                name="AFK Since",
-                value=english_elapsed(record["set_at"]),
-                inline=False,
-            )
-            embed.set_footer(text=f"{config.BOT_NAME} | Presence Status")
-            embeds.append(embed)
         await message.channel.send(
-            embeds=embeds,
-            allowed_mentions=discord.AllowedMentions.none(),
+            embeds=embeds, allowed_mentions=discord.AllowedMentions.none()
         )
 
 

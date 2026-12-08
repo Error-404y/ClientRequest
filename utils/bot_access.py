@@ -2,7 +2,6 @@ import re
 
 import aiosqlite
 from discord import app_commands
-from discord.ext import commands
 
 import config
 from utils.embeds import error as error_embed
@@ -10,9 +9,6 @@ from utils.embeds import error as error_embed
 BOT_ACCESS_OWNER_IDS = frozenset(config.BOT_OWNER_IDS)
 BOT_ACCESS_OWNER_ID = config.BOT_OWNER_IDS[0]
 
-
-class BotAccessDenied(commands.CheckFailure):
-    pass
 
 
 def parse_user_id(value):

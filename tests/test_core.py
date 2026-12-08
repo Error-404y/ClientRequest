@@ -11,7 +11,6 @@ import discord
 import pytz
 
 import config
-from cogs.afk import english_elapsed
 from cogs.automod import AutoModeration, build_actions
 from cogs.diagnostics import Diagnostics
 from cogs.escalations import minutes_since
@@ -26,53 +25,58 @@ from cogs.onboarding import (
     setup_permission_report,
     welcome_embed,
 )
-from cogs.stats import average_interval, staff_metrics
 from utils.database import (
     add_infraction,
     add_setup_admin,
-    auto_assign_ticket,
     clear_afk_status,
-    close_ticket,
-    create_ticket_record,
-    escalation_event_exists,
     get_afk_statuses,
     get_guild_settings,
     get_infraction_by_uuid,
-    get_latest_closed_ticket_for_user_type,
-    get_next_ticket_number,
-    get_open_ticket_for_user,
-    get_staff_availability,
     get_ticket_by_uuid,
-    get_ticket_controls,
-    get_ticket_owner,
-    get_ticket_panels,
-    get_ticket_record,
     process_afk_message,
-    process_ticket_message,
-    register_escalation_event,
-    register_ticket_panel,
     remove_infraction_by_uuid,
     remove_setup_admin,
     remove_user_warning,
     reset_guild_settings,
     save_guild_settings,
     set_afk_status,
-    set_staff_availability,
-    set_ticket_label,
-    set_ticket_priority,
-    set_ticket_waiting_on,
     setup_database,
-    toggle_ticket_claim,
-    transfer_ticket_claim,
 )
 from utils.embeds import (
     apply_ticket_label,
+    duration,
     estimate_response_time,
+    relative,
     ticket_claimed_dm,
     ticket_closed_dm,
 )
 from utils.logger import log_exception
 from utils.permissions import can_manage_setup_admins, can_setup, is_owner
+from utils.ticket_database import (
+    auto_assign_ticket,
+    average_seconds,
+    close_ticket,
+    create_ticket_record,
+    escalation_event_exists,
+    get_latest_closed_ticket_for_user_type,
+    get_next_ticket_number,
+    get_open_ticket_for_user,
+    get_staff_availability,
+    get_staff_metrics,
+    get_ticket_controls,
+    get_ticket_owner,
+    get_ticket_panels,
+    get_ticket_record,
+    process_ticket_message,
+    register_escalation_event,
+    register_ticket_panel,
+    set_staff_availability,
+    set_ticket_label,
+    set_ticket_priority,
+    set_ticket_waiting_on,
+    toggle_ticket_claim,
+    transfer_ticket_claim,
+)
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -117,25 +121,21 @@ class ConfigurationTests(unittest.TestCase):
         self.assertGreaterEqual(hours_since(value, now), 25)
 
     def test_response_time_estimates(self):
-        self.assertEqual(estimate_response_time(0), "Currently unavailable")
-        self.assertEqual(estimate_response_time(3), "10–20 minutes")
-        self.assertEqual(estimate_response_time(5), "5–15 minutes")
+        self.assertEqual(estimate_response_time(0), "No staff available")
+        self.assertEqual(estimate_response_time(3), "10-20 minutes")
+        self.assertEqual(estimate_response_time(5), "5-15 minutes")
 
     def test_ticket_lifecycle_direct_messages_use_structured_embeds(self):
         guild = SimpleNamespace(name="Moonlit Tokyo", icon=None)
-        channel = SimpleNamespace(name="high-partnership-002")
+        channel = SimpleNamespace(name="high-partnership-002", mention="<#42>")
         staff = SimpleNamespace(display_name="Error - 404 -")
         claimed = ticket_claimed_dm(guild, channel, staff)
         closed = ticket_closed_dm(guild, channel, staff, "Testing", True)
-        self.assertEqual(claimed.title, "Your Ticket Is Now Under Review")
-        self.assertEqual(closed.title, "Your Ticket Has Been Closed")
+        self.assertEqual(claimed.title, "Ticket Under Review")
+        self.assertEqual(closed.title, "Ticket Closed")
         self.assertIn("Testing", [field.value for field in closed.fields])
-        self.assertIn(
-            "#high-partnership-002", [field.value for field in claimed.fields]
-        )
-        self.assertTrue(
-            any("Attached to this message" in field.value for field in closed.fields)
-        )
+        self.assertIn("<#42>", claimed.description)
+        self.assertIn("Attached", [field.value for field in closed.fields])
 
     def test_escalation_age(self):
         zone = pytz.timezone(config.TIMEZONE)
@@ -154,7 +154,7 @@ class ConfigurationTests(unittest.TestCase):
             root / "cogs" / "onboarding.py",
             root / "cogs" / "transcript.py",
             root / "cogs" / "updates.py",
-            root / "utils" / "ticket_actions.py",
+            root / "utils" / "ticket_lifecycle.py",
             root / "views" / "dropdown.py",
             root / "views" / "ticket_buttons.py",
         )
@@ -170,7 +170,7 @@ class ConfigurationTests(unittest.TestCase):
         )
         self.assertNotIn("async def create_ticket_record(", database)
         self.assertIn("async def create_ticket_record(", ticket_database)
-        self.assertIn("TICKET_DATABASE_EXPORTS", database)
+        self.assertNotIn("ticket_database", database)
 
     def test_background_ticket_audits_use_response_state(self):
         root = Path(__file__).resolve().parents[1]
@@ -179,15 +179,15 @@ class ConfigurationTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertNotIn("channel.history(limit=None)", inactivity)
-        self.assertIn('waiting_on != "user"', inactivity)
-        self.assertIn('waiting_on != "staff"', escalations)
+        self.assertIn('["waiting_on"] != "user"', inactivity)
+        self.assertIn('["waiting_on"] != "staff"', escalations)
         self.assertNotIn("Unclaimed Ticket Escalation", escalations)
         self.assertNotIn("Customer Response Overdue", escalations)
         self.assertIn('f"six_hour_ticket_review:{response_cycle}"', escalations)
-        self.assertIn('f"high_priority:{response_cycle}"', escalations)
+        self.assertIn('"high_priority"', escalations)
         self.assertNotIn("has_staff_response", escalations)
 
-    def test_update_embed_uses_server_label(self):
+    def test_update_embed_stays_server_scoped(self):
         source = (
             Path(__file__)
             .resolve()
@@ -195,8 +195,8 @@ class ConfigurationTests(unittest.TestCase):
             .joinpath("cogs", "updates.py")
             .read_text(encoding="utf-8")
         )
-        self.assertIn('name="Server", value=guild.name', source)
-        self.assertNotIn('name="Environment", value=guild.name', source)
+        self.assertNotIn("Environment", source)
+        self.assertNotIn("for guild in self.bot.guilds", source)
 
     def test_public_setup_ticket_option_parser(self):
         self.assertEqual(
@@ -294,10 +294,10 @@ class ConfigurationTests(unittest.TestCase):
         self.assertTrue(permissions.moderate_members)
         self.assertTrue(permissions.manage_guild)
 
-    def test_afk_elapsed_time_is_english(self):
+    def test_afk_elapsed_time_uses_discord_relative_timestamps(self):
         now = datetime.now(pytz.utc)
         value = (now - timedelta(hours=10)).isoformat()
-        self.assertEqual(english_elapsed(value, now), "10 hours ago")
+        self.assertRegex(relative(value), r"^<t:\d+:R>$")
 
     def test_automod_timeout_is_only_added_when_requested(self):
         without_timeout = build_actions(123, 0)
@@ -382,7 +382,7 @@ class ConfigurationTests(unittest.TestCase):
             ("invalid", "2026-09-05T10:10:00+00:00"),
             ("2026-09-05T11:00:00+00:00", "2026-09-05T10:00:00+00:00"),
         ]
-        self.assertEqual(average_interval(rows), "5m 30s")
+        self.assertEqual(duration(average_seconds(rows)), "5m 30s")
 
     def test_staff_statistics_are_registered_as_slash_commands(self):
         source = (
@@ -420,8 +420,8 @@ class ConfigurationTests(unittest.TestCase):
         bot = SimpleNamespace(tree=SimpleNamespace(walk_commands=lambda: commands))
         overview = str(help_center_embed(bot, "overview").to_dict())
         moderation = str(help_center_embed(bot, "moderation").to_dict())
-        self.assertIn("Send a Support Request", overview)
-        self.assertIn("Configure the Bot", overview)
+        self.assertIn("Get Support", overview)
+        self.assertIn("Configure", overview)
         self.assertNotIn("Discord permissions", overview)
         self.assertIn("Apply an Action", moderation)
         self.assertIn("/warnz", moderation)
@@ -434,7 +434,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("#ticket", rendered)
         self.assertIn("/doctorz scan", rendered)
         self.assertIn("/help", rendered)
-        self.assertIn("How Members Request Support", rendered)
+        self.assertIn("What You Get", rendered)
         self.assertLessEqual(len(embed), 6000)
         self.assertLessEqual(len(payload.get("fields", [])), 25)
         self.assertTrue(
@@ -453,7 +453,7 @@ class ConfigurationTests(unittest.TestCase):
             Path(__file__)
             .resolve()
             .parents[1]
-            .joinpath("cogs", "findz.py")
+            .joinpath("cogs", "moderation_history.py")
             .read_text(encoding="utf-8")
         )
         dropdown_source = (
@@ -471,8 +471,8 @@ class ConfigurationTests(unittest.TestCase):
             .read_text(encoding="utf-8")
         )
         self.assertNotIn("for guild in self.bot.guilds", updates_source)
-        self.assertIn("get_infraction_by_uuid(uuid_value, guild_id)", find_source)
-        self.assertIn("get_ticket_by_uuid(uuid_value, guild_id)", find_source)
+        self.assertIn("get_infraction_by_uuid(value, guild.id)", find_source)
+        self.assertIn("get_ticket_by_uuid(value, guild.id)", find_source)
         self.assertNotIn("config .SETUP_USER_ID", dropdown_source)
         self.assertNotIn("config.SETUP_USER_ID", transcript_source)
 
@@ -490,7 +490,7 @@ class ConfigurationTests(unittest.TestCase):
             Path(__file__)
             .resolve()
             .parents[1]
-            .joinpath("cogs", "ban.py")
+            .joinpath("cogs", "moderation.py")
             .read_text(encoding="utf-8")
         )
         tree = ast.parse(source)
@@ -604,8 +604,8 @@ class ConfigurationTests(unittest.TestCase):
         )
         self.assertNotIn("copy_global_to", source)
         self.assertNotIn("clear_commands", source)
-        self.assertIn("global_synced = await bot.tree.sync()", source)
-        self.assertIn("after three attempts", source)
+        self.assertIn("synced = await bot.tree.sync()", source)
+        self.assertIn("SYNC_DELAYS = (0, 2, 5)", source)
 
     def test_ticket_workflows_avoid_channel_name_and_topic_rate_limits(self):
         source = (
@@ -641,16 +641,16 @@ class ConfigurationTests(unittest.TestCase):
             Path(__file__)
             .resolve()
             .parents[1]
-            .joinpath("utils", "ticket_actions.py")
+            .joinpath("utils", "ticket_lifecycle.py")
             .read_text(encoding="utf-8")
         )
         workflow = source.split("async def close_ticket_channel", 1)[1]
         self.assertLess(
             workflow.index("await set_ticket_control_message"),
-            workflow.index("await member.send"),
+            workflow.index("await send_close_notice"),
         )
         self.assertIn("created_messages", workflow)
-        self.assertIn("await rollback_close()", workflow)
+        self.assertIn("await rollback()", workflow)
 
     def test_startup_recreates_missing_ticket_controls(self):
         source = (
@@ -661,7 +661,7 @@ class ConfigurationTests(unittest.TestCase):
             .read_text(encoding="utf-8")
         )
         self.assertIn("Missing Ticket Controls Recreated", source)
-        self.assertIn("view=self.control_view(record)", source)
+        self.assertIn("view=ticket_lifecycle.controls_for(record)", source)
         self.assertIn(
             "await set_ticket_control_message(channel.id, message.id)", source
         )
@@ -674,10 +674,10 @@ class ConfigurationTests(unittest.TestCase):
             .joinpath("main.py")
             .read_text(encoding="utf-8")
         )
-        self.assertIn("discord.InteractionType.component", source)
-        self.assertIn("discord.InteractionType.modal_submit", source)
+        self.assertIn("discord.InteractionType.application_command", source)
+        self.assertEqual(source.count("log_interaction("), 1)
 
-    def test_operations_console_is_compact_and_shard_aware(self):
+    def test_startup_log_is_plain_and_shard_aware(self):
         source = (
             Path(__file__)
             .resolve()
@@ -685,13 +685,12 @@ class ConfigurationTests(unittest.TestCase):
             .joinpath("main.py")
             .read_text(encoding="utf-8")
         )
-        self.assertIn('console_row("CONNECTED SERVERS"', source)
-        self.assertIn('console_row("CONNECTED SHARDS"', source)
         self.assertIn("commands.AutoShardedBot", source)
-        self.assertIn("database_health(deep=False)", source)
-        self.assertNotIn("Connected to Server:", source)
-        self.assertNotIn("for gid, gcfg in config.GUILDS.items()", source)
-        self.assertNotIn("PRIMARY SERVER", source)
+        self.assertIn("len(bot.shards)", source)
+        self.assertIn("database_health()", source)
+        self.assertTrue(source.isascii())
+        self.assertNotIn("console_row", source)
+        self.assertNotIn("print(", source)
 
     def test_runtime_uses_one_configured_timezone(self):
         root = Path(__file__).resolve().parents[1]
@@ -713,15 +712,15 @@ class ConfigurationTests(unittest.TestCase):
             .joinpath("cogs", "diagnostics.py")
             .read_text(encoding="utf-8")
         )
-        self.assertIn("Stale staff role IDs", source)
-        self.assertIn("No configured staff role could be resolved", source)
+        self.assertIn("Unknown staff role IDs", source)
+        self.assertIn("No configured staff role exists", source)
 
-    def test_unban_infractions_include_guild_scope(self):
+    def test_moderation_infractions_include_guild_scope(self):
         source = (
             Path(__file__)
             .resolve()
             .parents[1]
-            .joinpath("views", "unban_buttons.py")
+            .joinpath("utils", "moderation.py")
             .read_text(encoding="utf-8")
         )
         tree = ast.parse(source)
@@ -1045,7 +1044,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             await close_ticket(101, datetime.now().isoformat(), 300, "Done")
         )
-        from utils.database import get_ticket_record, reopen_ticket
+        from utils.ticket_database import get_ticket_record, reopen_ticket
 
         self.assertTrue(await reopen_ticket(101))
         self.assertFalse(await reopen_ticket(101))
@@ -1085,7 +1084,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await toggle_ticket_claim(111, 311, now))["status"], "claimed")
         self.assertEqual((await toggle_ticket_claim(112, 311, now))["status"], "claimed")
         self.assertTrue(await close_ticket(111, now, 311, "Resolved"))
-        metrics = await staff_metrics(self.guild_id, 311)
+        metrics = await get_staff_metrics(self.guild_id, 311)
         self.assertEqual(metrics["assigned"], 1)
         self.assertEqual(metrics["closed"], 1)
 
@@ -1100,7 +1099,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             109, self.guild_id, 209, "Technical", datetime.now().isoformat()
         )
         self.assertTrue(await set_ticket_label(109, "Urgent"))
-        from utils.database import get_ticket_record
+        from utils.ticket_database import get_ticket_record
 
         record = await get_ticket_record(109)
         self.assertEqual(record["label"], "Urgent")
@@ -1114,7 +1113,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         embed = discord.Embed(title="Support Ticket")
         apply_ticket_label(embed, "Technical")
         apply_ticket_label(embed, "Escalated")
-        fields = [field for field in embed.fields if field.name == "Ticket Label"]
+        fields = [field for field in embed.fields if field.name in {"Label", "Ticket Label"}]
         self.assertEqual(len(fields), 1)
         self.assertEqual(fields[0].value, "Escalated")
 

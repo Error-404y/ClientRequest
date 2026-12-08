@@ -148,7 +148,7 @@ async def _create_transcript(channel, lightweight=False):
             user_id = None
     if user_id is None:
         try:
-            from utils.database import get_ticket_owner
+            from utils.ticket_database import get_ticket_owner
 
             user_id = await get_ticket_owner(channel.id)
         except Exception as error:

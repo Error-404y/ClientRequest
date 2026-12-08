@@ -1,275 +1,234 @@
+from datetime import datetime, timezone
+
 import discord
 
 import config
 
-PRIMARY = discord.Color.from_rgb(88, 101, 242)
-SUCCESS = discord.Color.green()
-ERROR = discord.Color.red()
-WARNING = discord.Color.orange()
+PRIMARY = discord.Color(0x5865F2)
+SUCCESS = discord.Color(0x57F287)
+WARNING = discord.Color(0xFEE75C)
+DANGER = discord.Color(0xED4245)
+NEUTRAL = discord.Color(0x99AAB5)
+ERROR = DANGER
+
+NOT_ASSIGNED = "Not assigned"
+WAITING_FOR_STAFF = "Waiting for staff"
+
+TICKET_PROMPTS = {
+    "Partnership": (
+        "Share your community link, member count and what you expect "
+        "from the partnership."
+    ),
+    "Reports": "Describe what happened and add names, links or screenshots.",
+    "Player Reports": "Describe what happened and add names, links or screenshots.",
+    "Billing/Issues": "Describe the problem in detail. Screenshots or error messages help.",
+    "Issues": "Describe the problem in detail. Screenshots or error messages help.",
+    "Questions": "Ask your question here. Staff will answer in this channel.",
+}
+DEFAULT_PROMPT = "Describe your request here. The staff team has been notified."
+ANSWERS_PROMPT = "Your answers are listed below. Add anything else that helps."
 
 
-def estimate_response_time(available_staff):
-    if available_staff <= 0:
-        return "Currently unavailable"
-    if available_staff == 1:
-        return "20–30 minutes"
-    if available_staff == 2:
-        return "15–25 minutes"
-    if available_staff == 3:
-        return "10–20 minutes"
-    return "5–15 minutes"
+def icon_url(target):
+    asset = getattr(target, "display_avatar", None) or getattr(target, "icon", None)
+    return getattr(asset, "url", None)
 
 
-def ticket_panel(
-    bot=None, guild=None, available_staff=0, response_time="Currently unavailable"
+def duration(seconds):
+    if seconds is None or seconds < 0:
+        return "N/A"
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, seconds = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m {seconds}s"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}h {minutes}m"
+    days, hours = divmod(hours, 24)
+    return f"{days}d {hours}h"
+
+
+def relative(value):
+    if value is None:
+        return "Unknown"
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return value
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return f"<t:{int(value.timestamp())}:R>"
+
+
+def build(
+    title,
+    description=None,
+    *,
+    color=PRIMARY,
+    fields=(),
+    footer=None,
+    thumbnail=None,
+    author=None,
+    timestamp=True,
 ):
-    server_name = guild.name if guild else "Support Portal"
-    embed = discord.Embed(
-        title=f"{config.BOT_NAME} Support Portal",
-        description=(
-            f"Welcome to the **{server_name}** support portal. "
-            "Please choose the appropriate option from the dropdown menu below to open a private ticket. "
-            "Our staff team is available for questions, reports, requests, issues, and general support."
-        ),
-        color=PRIMARY,
-    )
-    embed.add_field(
-        name="Process",
-        value=(
-            "1. Select the appropriate ticket type from the dropdown menu below.\n"
-            "2. A private channel will be created for you automatically.\n"
-            "3. Describe your request or issue directly in the channel."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="Guidelines",
-        value=(
-            "• Please provide clear and accurate information.\n"
-            "• Include relevant details or supporting evidence when needed, such as screenshots, links, messages, files, or logs.\n"
-            "• Please avoid opening multiple tickets for the same matter."
-        ),
-        inline=False,
-    )
-    embed.add_field(name="Available Staff", value=f"**{available_staff}**", inline=True)
-    embed.add_field(
-        name="Estimated Response Time", value=f"**{response_time}**", inline=True
-    )
-    if bot and bot.user and bot.user.avatar:
-        embed.set_thumbnail(url=bot.user.avatar.url)
-    embed.set_footer(text=f"{server_name} Operations | {config.BOT_CREDITS}")
+    embed = discord.Embed(title=title, description=description, color=color)
+    if timestamp:
+        embed.timestamp = discord.utils.utcnow()
+    for field in fields:
+        name, value = field[0], field[1]
+        if value is None or value == "":
+            continue
+        inline = field[2] if len(field) > 2 else True
+        embed.add_field(name=str(name)[:256], value=str(value)[:1024], inline=inline)
+    if thumbnail:
+        embed.set_thumbnail(url=thumbnail)
+    if author is not None:
+        embed.set_author(
+            name=str(getattr(author, "name", author))[:256], icon_url=icon_url(author)
+        )
+    embed.set_footer(text=f"{config.BOT_NAME} | {footer}" if footer else config.BOT_NAME)
     return embed
 
 
-def ticket_created(user, application, form, ticket_uuid=None, custom_answers=None):
-    title = "Support Ticket Created" if not form else "Application Ticket Initiated"
-    desc = "Hello! Your private ticket has been successfully created. Please describe your request below."
+def error(message, title="Error"):
+    return build(title, message, color=DANGER, timestamp=False)
 
-    if application == "Partnership":
-        desc = "Hello! Your partnership ticket has been created. Please describe your partnership proposal, including your community link, member count, and what you expect from this partnership."
-    elif application in {"Reports", "Player Reports"}:
-        desc = "Hello! Your report ticket has been created. Please describe the matter clearly and include any relevant names, references, context, or supporting evidence."
-    elif application == "Billing/Issues":
-        desc = "Hello! Your support ticket has been created. Please describe the technical issue or billing query you are experiencing in detail."
-    elif form:
-        desc = "Hello! Your private application ticket has been successfully created. Please follow the instructions below to complete your request."
 
-    embed = discord.Embed(title=title, description=desc, color=PRIMARY)
-    embed.add_field(name="User", value=user.mention, inline=True)
-    embed.add_field(name="Ticket Category", value=application, inline=True)
-    embed.add_field(name="Ticket Label", value="Not assigned", inline=True)
+def success(message, title="Done"):
+    return build(title, message, color=SUCCESS, timestamp=False)
 
-    if ticket_uuid:
-        embed.add_field(name="Ticket UUID", value=f"`{ticket_uuid}`", inline=False)
 
-    if custom_answers:
-        for response in custom_answers[:5]:
-            embed.add_field(
-                name=str(response.get("question") or "Question")[:256],
-                value=str(response.get("answer") or "Not provided")[:1024],
-                inline=False,
-            )
+def member_notice(guild, title, description, color=PRIMARY, fields=(), footer=None):
+    return build(
+        title, description, color=color, fields=fields, footer=footer, author=guild
+    )
 
-    if form:
-        embed.add_field(
-            name="Form Link", value=f"[Click Here to Open Form]({form})", inline=False
-        )
-        embed.add_field(
-            name="Instructions",
-            value="Please click the link above to fill out your form. Once submitted, post a confirmation message in this channel so our staff team can proceed with your evaluation.",
-            inline=False,
-        )
-    elif custom_answers:
-        embed.add_field(
-            name="Instructions",
-            value="Your form responses are recorded above. Add any supporting evidence or additional context in this channel.",
-            inline=False,
-        )
-    else:
-        embed.add_field(
-            name="Instructions",
-            value="Please write details of your request directly in this channel. Our support team has been notified and will assist you shortly.",
-            inline=False,
-        )
 
-    embed.set_thumbnail(url=user.display_avatar.url)
-    embed.set_footer(text=f"{config.BOT_NAME} | Private Channel")
+def set_field(embed, names, value, inline=True, add=True):
+    wanted = {name.casefold() for name in names}
+    for index, field in enumerate(embed.fields):
+        if str(field.name).casefold() in wanted:
+            embed.set_field_at(index, name=field.name, value=value, inline=inline)
+            return embed
+    if add:
+        embed.add_field(name=names[0], value=value, inline=inline)
     return embed
 
 
 def apply_ticket_label(embed, label):
-    value = label or "Not assigned"
-    for index, field in enumerate(embed.fields):
-        if field.name.casefold() == "ticket label":
-            embed.set_field_at(index, name="Ticket Label", value=value, inline=True)
-            return embed
-    embed.add_field(name="Ticket Label", value=value, inline=True)
-    return embed
+    return set_field(embed, ("Label", "Ticket Label"), label or NOT_ASSIGNED)
+
+
+def apply_ticket_status(embed, claimed_by):
+    value = f"Claimed by <@{claimed_by}>" if claimed_by else WAITING_FOR_STAFF
+    return set_field(embed, ("Status",), value, add=False)
+
+
+def estimate_response_time(available_staff):
+    if available_staff <= 0:
+        return "No staff available"
+    if available_staff == 1:
+        return "20-30 minutes"
+    if available_staff == 2:
+        return "15-25 minutes"
+    if available_staff == 3:
+        return "10-20 minutes"
+    return "5-15 minutes"
+
+
+def ticket_panel(bot=None, guild=None, available_staff=0, response_time=None):
+    name = guild.name if guild else "Support"
+    return build(
+        f"{name} Support",
+        "Pick a ticket type below. A private channel opens for you and the staff team.",
+        fields=(
+            ("Staff Available", f"**{available_staff}**"),
+            ("Response Time", f"**{response_time or estimate_response_time(0)}**"),
+        ),
+        footer=config.BOT_CREDITS,
+        thumbnail=icon_url(guild) or icon_url(getattr(bot, "user", None)),
+        timestamp=False,
+    )
+
+
+def ticket_created(user, application, ticket_uuid=None, custom_answers=None):
+    prompt = (
+        ANSWERS_PROMPT
+        if custom_answers
+        else TICKET_PROMPTS.get(application, DEFAULT_PROMPT)
+    )
+    fields = [
+        ("Opened By", user.mention),
+        ("Status", WAITING_FOR_STAFF),
+        ("Label", NOT_ASSIGNED),
+    ]
+    for response in (custom_answers or [])[:5]:
+        fields.append(
+            (
+                str(response.get("question") or "Question"),
+                str(response.get("answer") or "Not provided"),
+                False,
+            )
+        )
+    if ticket_uuid:
+        fields.append(("Ticket ID", f"`{ticket_uuid}`", False))
+    return build(
+        f"{application} Ticket",
+        prompt,
+        fields=fields,
+        footer="Ticket",
+        thumbnail=icon_url(user),
+    )
 
 
 def ticket_claimed_dm(guild, channel, staff, bot_user=None):
-    embed = discord.Embed(
-        title="Your Ticket Is Now Under Review",
-        description=(
-            "A member of the support team has accepted responsibility for your request. "
-            "Your ticket is now being reviewed and any further communication will continue in the private ticket channel."
-        ),
-        color=PRIMARY,
-        timestamp=discord.utils.utcnow(),
+    return member_notice(
+        guild,
+        "Ticket Under Review",
+        f"**{staff.display_name}** is now handling your ticket {channel.mention}.",
+        footer="Reply inside the ticket channel",
     )
-    guild_icon = getattr(getattr(guild, "icon", None), "url", None)
-    bot_icon = getattr(getattr(bot_user, "display_avatar", None), "url", None)
-    branding_icon = guild_icon or bot_icon
-    if branding_icon:
-        embed.set_author(
-            name=f"{guild.name} | Support Operations", icon_url=branding_icon
-        )
-    else:
-        embed.set_author(name=f"{guild.name} | Support Operations")
-    embed.add_field(name="Current Status", value="Under Review", inline=True)
-    embed.add_field(name="Ticket Reference", value=f"#{channel.name}", inline=True)
-    embed.add_field(name="Assigned Staff", value=staff.display_name, inline=True)
-    embed.add_field(
-        name="What Happens Next",
-        value=(
-            "The assigned staff member will review the information already provided. "
-            "Please keep notifications enabled and respond in the ticket channel if additional details are requested."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="Important Information",
-        value="This is an automated status notification. Reply inside your ticket channel instead of responding to this direct message.",
-        inline=False,
-    )
-    if bot_icon:
-        embed.set_thumbnail(url=bot_icon)
-    embed.set_footer(text=f"{config.BOT_NAME} | Ticket Lifecycle Notification")
-    return embed
 
 
 def ticket_closed_dm(
     guild, channel, moderator, reason, transcript_attached, bot_user=None
 ):
-    transcript_status = (
-        "Attached to this message as a downloadable archive."
-        if transcript_attached
-        else "A transcript could not be attached to this notification. Contact the support team if you require a copy."
-    )
-    embed = discord.Embed(
-        title="Your Ticket Has Been Closed",
-        description=(
-            "The support team has completed the active handling of your request and the private ticket channel has been archived. "
-            "The closure details are provided below for your records."
+    return member_notice(
+        guild,
+        "Ticket Closed",
+        f"Your ticket **#{channel.name}** was closed.",
+        color=NEUTRAL,
+        fields=(
+            ("Closed By", moderator.display_name),
+            ("Transcript", "Attached" if transcript_attached else "Not available"),
+            ("Reason", reason or "No reason given", False),
         ),
-        color=SUCCESS,
-        timestamp=discord.utils.utcnow(),
+        footer="Open a new ticket if you need more help",
     )
-    guild_icon = getattr(getattr(guild, "icon", None), "url", None)
-    bot_icon = getattr(getattr(bot_user, "display_avatar", None), "url", None)
-    branding_icon = guild_icon or bot_icon
-    if branding_icon:
-        embed.set_author(
-            name=f"{guild.name} | Support Operations", icon_url=branding_icon
-        )
-    else:
-        embed.set_author(name=f"{guild.name} | Support Operations")
-    embed.add_field(name="Final Status", value="Closed and Archived", inline=True)
-    embed.add_field(name="Ticket Reference", value=f"#{channel.name}", inline=True)
-    embed.add_field(name="Closed By", value=moderator.display_name, inline=True)
-    embed.add_field(
-        name="Closure Reason", value=reason or "No reason was provided.", inline=False
-    )
-    embed.add_field(name="Transcript", value=transcript_status, inline=False)
-    embed.add_field(
-        name="Need Further Assistance",
-        value=(
-            "If the matter is unresolved or you need additional support, open a new ticket through the official ticket panel "
-            "and reference the ticket name shown above."
-        ),
-        inline=False,
-    )
-    if bot_icon:
-        embed.set_thumbnail(url=bot_icon)
-    embed.set_footer(text=f"{config.BOT_NAME} | Ticket Closure Record")
-    return embed
 
 
 def ticket_closed(moderator, reason="No reason provided", applicant=None):
-    embed = discord.Embed(
-        title="Ticket Closed & Archived",
-        description="This application ticket has been closed by staff. The applicant has been removed from the channel.",
-        color=WARNING,
-    )
-    embed.add_field(name="Closed By", value=moderator.mention, inline=True)
-    embed.add_field(name="Status", value="Archived", inline=True)
-    embed.add_field(name="Close Reason", value=reason, inline=False)
+    fields = [("Closed By", moderator.mention)]
     if applicant:
-        embed.add_field(
-            name="Applicant",
-            value=f"{applicant.mention} (`{applicant.id}`)",
-            inline=False,
-        )
-        embed.set_thumbnail(url=applicant.display_avatar.url)
-    else:
-        embed.set_thumbnail(url=moderator.display_avatar.url)
-    embed.add_field(
-        name="Actions",
-        value="Authorized administrators can view/save the transcript or delete the channel using the controls below.",
-        inline=False,
+        fields.append(("Member", applicant.mention))
+    fields.append(("Reason", reason, False))
+    return build(
+        "Ticket Closed",
+        "This channel is archived. Staff can reopen it, save a transcript or delete it.",
+        color=NEUTRAL,
+        fields=fields,
+        footer="Archived",
+        thumbnail=icon_url(applicant or moderator),
     )
-    embed.set_footer(text=f"{config.BOT_NAME} | Audit Log")
-    return embed
 
 
 def ticket_reopened(applicant=None):
-    embed = discord.Embed(
-        title="Ticket Reopened",
-        description="The ticket channel has been reopened. The applicant has been added back to the channel permissions.",
-        color=SUCCESS,
+    description = (
+        f"{applicant.mention} can write in this channel again."
+        if applicant
+        else "This ticket is open again."
     )
-    embed.add_field(name="Status", value="Active / Reopened", inline=True)
-    embed.add_field(
-        name="Channel permissions", value="Restored to original state", inline=True
-    )
-    if applicant:
-        embed.add_field(
-            name="Applicant",
-            value=f"{applicant.mention} (`{applicant.id}`)",
-            inline=False,
-        )
-        embed.set_thumbnail(url=applicant.display_avatar.url)
-    embed.set_footer(text=config.BOT_NAME)
-    return embed
-
-
-def error(message):
-    embed = discord.Embed(title="Request Denied", description=message, color=ERROR)
-    embed.set_footer(text=config.BOT_NAME)
-    return embed
-
-
-def success(message):
-    embed = discord.Embed(title="Request Processed", description=message, color=SUCCESS)
-    embed.set_footer(text=config.BOT_NAME)
-    return embed
+    return build("Ticket Reopened", description, color=SUCCESS, footer="Ticket")

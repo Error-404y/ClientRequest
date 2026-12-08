@@ -1,5 +1,4 @@
 import asyncio
-from datetime import datetime
 
 import discord
 import pytz
@@ -7,32 +6,72 @@ from discord import app_commands
 from discord.ext import commands
 
 import config
-from utils.database import (
+from utils import ticket_lifecycle
+from utils.embeds import build, estimate_response_time, ticket_panel
+from utils.embeds import error as error_embed
+from utils.logger import log_exception, log_interaction
+from utils.members import is_online
+from utils.permissions import is_staff
+from utils.ticket_database import (
     get_staff_availability,
     get_ticket_panels,
     register_ticket_panel,
     remove_ticket_panel,
     set_staff_availability,
 )
-from utils.embeds import error as error_embed
-from utils.embeds import estimate_response_time, ticket_panel
-from utils.logger import log_exception, log_interaction
-from utils.permissions import is_staff
 
+STATUS_CHOICES = ["Available", "Busy", "Away", "On Break", "Do Not Assign", "Offline"]
 STATUS_COLORS = {
-    "Available": 0x2ECC71,
+    "Available": 0x57F287,
     "Busy": 0xF0B232,
     "Away": 0xE67E22,
     "On Break": 0x3498DB,
-    "Do Not Assign": 0xE74C3C,
+    "Do Not Assign": 0xED4245,
     "Offline": 0x747F8D,
 }
+
+
+def is_ticket_panel_message(bot, message):
+    if not bot.user or message.author.id != bot.user.id:
+        return False
+    return any(
+        getattr(component, "custom_id", None) == "zer_application_dropdown"
+        for row in message.components
+        for component in getattr(row, "children", [])
+    )
+
+
+def count_available(guild, records):
+    return sum(
+        1
+        for record in records
+        if record["status"] == "Available"
+        and (member := guild.get_member(record["user_id"])) is not None
+        and is_staff(member)
+        and is_online(member)
+    )
+
+
+async def require_staff(interaction):
+    if interaction.guild is None or not config.is_guild_configured(interaction.guild.id):
+        await interaction.response.send_message(
+            embed=error_embed("This command only works in a configured server."),
+            ephemeral=True,
+        )
+        return False
+    if not is_staff(interaction.user):
+        await interaction.response.send_message(
+            embed=error_embed("Only staff can use this command."), ephemeral=True
+        )
+        return False
+    return True
 
 
 class Availability(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.presence_refresh_tasks = {}
+        self.panel_state = {}
 
     def cog_unload(self):
         for task in self.presence_refresh_tasks.values():
@@ -56,15 +95,11 @@ class Availability(commands.Cog):
 
     @commands.Cog.listener()
     async def on_presence_update(self, before, after):
-        if before.status == after.status or not config.is_guild_configured(
-            after.guild.id
-        ):
+        if before.status == after.status or after.bot or not is_staff(after):
             return
-        records = await get_staff_availability(after.guild.id)
-        available_ids = {
-            record["user_id"] for record in records if record["status"] == "Available"
-        }
-        if after.id not in available_ids or not is_staff(after):
+        if not config.is_guild_configured(after.guild.id):
+            return
+        if is_online(before) == is_online(after):
             return
         current = self.presence_refresh_tasks.get(after.guild.id)
         if current is None or current.done():
@@ -72,30 +107,19 @@ class Availability(commands.Cog):
                 self.delayed_presence_refresh(after.guild)
             )
 
-    def is_ticket_panel_message(self, message):
-        for row in message.components:
-            for component in getattr(row, "children", []):
-                if getattr(component, "custom_id", None) == "zer_application_dropdown":
-                    return True
-        return False
-
     async def discover_ticket_panels(self, guild):
-        guild_config = config.get_guild_config(guild.id)
-        channel = guild.get_channel(guild_config["TICKET_PANEL_CHANNEL_ID"])
+        channel = guild.get_channel(config.get_guild_config(guild.id)["TICKET_PANEL_CHANNEL_ID"])
         if channel is None:
             return
+        timezone = pytz.timezone(config.get_timezone(guild.id))
         try:
             async for message in channel.history(limit=100):
-                if (
-                    self.bot.user
-                    and message.author.id == self.bot.user.id
-                    and self.is_ticket_panel_message(message)
-                ):
+                if is_ticket_panel_message(self.bot, message):
                     await register_ticket_panel(
                         guild.id,
                         channel.id,
                         message.id,
-                        message.created_at.astimezone(pytz.timezone(config.get_timezone(guild.id))).isoformat(),
+                        message.created_at.astimezone(timezone).isoformat(),
                     )
         except discord.HTTPException as error:
             log_exception(
@@ -106,23 +130,17 @@ class Availability(commands.Cog):
                 context="Ticket panel discovery failed",
             )
 
-    async def refresh_ticket_panels(self, guild):
+    async def refresh_ticket_panels(self, guild, force=False):
         records = await get_staff_availability(guild.id)
-        available_staff = sum(
-            1
-            for record in records
-            if record["status"] == "Available"
-            and (member := guild.get_member(record["user_id"])) is not None
-            and is_staff(member)
-            and member.status not in {discord.Status.offline, discord.Status.invisible}
-        )
+        available_staff = count_available(guild, records)
         response_time = estimate_response_time(available_staff)
+        if not force and self.panel_state.get(guild.id) == available_staff:
+            return 0, available_staff, response_time
         panels = await get_ticket_panels(guild.id)
         if not panels:
             await self.discover_ticket_panels(guild)
             panels = await get_ticket_panels(guild.id)
         refreshed = 0
-
         for panel in panels:
             channel = guild.get_channel(panel["channel_id"])
             if channel is None:
@@ -149,54 +167,30 @@ class Availability(commands.Cog):
                     channel=channel,
                     context="Ticket panel refresh failed",
                 )
-
+        self.panel_state[guild.id] = available_staff
         return refreshed, available_staff, response_time
 
     @app_commands.command(
-        name="availability", description="Set your current ticket-support availability"
+        name="availability", description="Set your availability for ticket work"
     )
-    @app_commands.describe(status="Your current availability for ticket assignments")
+    @app_commands.describe(status="Your current availability")
     @app_commands.choices(
-        status=[
-            app_commands.Choice(name="Available", value="Available"),
-            app_commands.Choice(name="Busy", value="Busy"),
-            app_commands.Choice(name="Away", value="Away"),
-            app_commands.Choice(name="On Break", value="On Break"),
-            app_commands.Choice(name="Do Not Assign", value="Do Not Assign"),
-            app_commands.Choice(name="Offline", value="Offline"),
-        ]
+        status=[app_commands.Choice(name=value, value=value) for value in STATUS_CHOICES]
     )
     async def availability(
         self, interaction: discord.Interaction, status: app_commands.Choice[str]
     ):
-        if interaction.guild is None or not config.is_guild_configured(
-            interaction.guild.id
-        ):
-            await interaction.response.send_message(
-                embed=error_embed(
-                    "This command can only be used in a configured server."
-                ),
-                ephemeral=True,
-            )
+        if not await require_staff(interaction):
             return
-        if not is_staff(interaction.user):
-            await interaction.response.send_message(
-                embed=error_embed(
-                    "You do not have permission to update staff availability."
-                ),
-                ephemeral=True,
-            )
-            return
-
         await interaction.response.defer(ephemeral=True)
         await set_staff_availability(
             interaction.guild.id,
             interaction.user.id,
             status.value,
-            datetime.now(pytz.timezone(config.get_timezone(interaction.guild.id))).isoformat(),
+            ticket_lifecycle.now_iso(interaction.guild.id),
         )
         refreshed, available_staff, response_time = await self.refresh_ticket_panels(
-            interaction.guild
+            interaction.guild, force=True
         )
         log_interaction(
             interaction.user,
@@ -204,94 +198,54 @@ class Availability(commands.Cog):
             interaction.channel,
             details=f"Status: {status.value}, Panels refreshed: {refreshed}",
         )
-
-        embed = discord.Embed(
-            title="Availability Updated",
-            description="Your staff availability has been updated successfully.",
-            color=STATUS_COLORS[status.value],
+        await interaction.followup.send(
+            embed=build(
+                "Availability Updated",
+                f"Your status is now **{status.value}**.",
+                color=STATUS_COLORS[status.value],
+                fields=(
+                    ("Staff Available", str(available_staff)),
+                    ("Response Time", response_time),
+                ),
+                footer="Staff",
+                timestamp=False,
+            ),
+            ephemeral=True,
         )
-        embed.add_field(name="Your Status", value=f"**{status.value}**", inline=True)
-        embed.add_field(
-            name="Available Staff", value=f"**{available_staff}**", inline=True
-        )
-        embed.add_field(
-            name="Estimated Response", value=f"**{response_time}**", inline=True
-        )
-        embed.add_field(
-            name="Ticket Panels Refreshed", value=str(refreshed), inline=False
-        )
-        embed.set_footer(text=f"{config.BOT_NAME} | Staff Operations")
-        await interaction.followup.send(embed=embed, ephemeral=True)
 
     @app_commands.command(
-        name="availabilitylist",
-        description="Display the current ticket-support availability team",
+        name="availabilitylist", description="Show the availability of the staff team"
     )
     async def availabilitylist(self, interaction: discord.Interaction):
-        if interaction.guild is None or not config.is_guild_configured(
-            interaction.guild.id
-        ):
-            await interaction.response.send_message(
-                embed=error_embed(
-                    "This command can only be used in a configured server."
-                ),
-                ephemeral=True,
-            )
+        if not await require_staff(interaction):
             return
-        if not is_staff(interaction.user):
-            await interaction.response.send_message(
-                embed=error_embed(
-                    "You do not have permission to view staff availability."
-                ),
-                ephemeral=True,
-            )
-            return
-
-        records = await get_staff_availability(interaction.guild.id)
+        guild = interaction.guild
         records = [
-            record
-            for record in records
-            if (member := interaction.guild.get_member(record["user_id"])) is not None
+            (member, record)
+            for record in await get_staff_availability(guild.id)
+            if (member := guild.get_member(record["user_id"])) is not None
             and is_staff(member)
         ]
-        available_staff = sum(
-            1
-            for record in records
-            if record["status"] == "Available"
-            and (member := interaction.guild.get_member(record["user_id"])) is not None
-            and is_staff(member)
-            and member.status not in {discord.Status.offline, discord.Status.invisible}
+        available_staff = count_available(guild, [record for _, record in records])
+        lines = []
+        for member, record in records:
+            status = record["status"]
+            if status == "Available" and not is_online(member):
+                status = "Available (offline on Discord)"
+            lines.append(f"{member.mention}: **{status}**")
+        await interaction.response.send_message(
+            embed=build(
+                "Staff Availability",
+                "\n".join(lines)[:4000] or "No staff member has set a status yet.",
+                fields=(
+                    ("Staff Available", str(available_staff)),
+                    ("Response Time", estimate_response_time(available_staff)),
+                ),
+                footer="Staff",
+                timestamp=False,
+            ),
+            ephemeral=True,
         )
-        embed = discord.Embed(
-            title=f"{config.BOT_NAME} Staff Availability",
-            description=f"Available staff: **{available_staff}**\nEstimated response time: **{estimate_response_time(available_staff)}**",
-            color=0x5865F2,
-        )
-
-        if not records:
-            embed.add_field(
-                name="Current Team",
-                value="No staff availability has been submitted yet.",
-                inline=False,
-            )
-        else:
-            lines = []
-            for record in records:
-                member = interaction.guild.get_member(record["user_id"])
-                name = member.mention if member else f"User `{record['user_id']}`"
-                status_text = record["status"]
-                if record["status"] == "Available" and member.status in {
-                    discord.Status.offline,
-                    discord.Status.invisible,
-                }:
-                    status_text = "Available (Discord Offline)"
-                lines.append(f"{name} — **{status_text}**")
-            embed.add_field(
-                name="Current Team", value="\n".join(lines)[:1024], inline=False
-            )
-
-        embed.set_footer(text=f"{config.BOT_NAME} | Staff Operations")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 async def setup(bot):

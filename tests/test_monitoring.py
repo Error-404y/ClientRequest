@@ -6,7 +6,7 @@ from unittest.mock import patch
 import aiosqlite
 
 import config
-from cogs.monitoring import format_duration
+from utils.embeds import duration
 from utils.metrics import MetricsRegistry
 from utils.monitoring import monitoring_history, persist_monitoring_sample
 
@@ -35,7 +35,7 @@ class MetricsRegistryTests(unittest.TestCase):
         self.assertGreater(stats["memory_mb"], 0)
 
     def test_monitoring_duration_format(self):
-        self.assertEqual(format_duration(90061), "1d 1h 1m 1s")
+        self.assertEqual(duration(90061), "1d 1h")
 
 
 class MonitoringPersistenceTests(unittest.IsolatedAsyncioTestCase):

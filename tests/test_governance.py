@@ -16,8 +16,6 @@ from utils.database import (
     complete_moderation_appeal,
     create_approval_request,
     create_moderation_appeal,
-    create_ticket_record,
-    delete_ticket_form,
     expire_approval_requests,
     fail_stale_appeal_reviews,
     fail_stale_approval_executions,
@@ -27,15 +25,19 @@ from utils.database import (
     get_moderation_appeal,
     get_risk_records,
     get_ticket_by_uuid,
-    get_ticket_form,
-    get_ticket_forms,
     set_approval_rule,
-    set_ticket_form,
     setup_database,
     update_moderation_appeal,
     vote_approval_request,
 )
 from utils.governance import APPROVAL_ACTIONS, calculate_risk, parse_ticket_questions
+from utils.ticket_database import (
+    create_ticket_record,
+    delete_ticket_form,
+    get_ticket_form,
+    get_ticket_forms,
+    set_ticket_form,
+)
 
 
 class GovernanceLogicTests(unittest.TestCase):
@@ -81,9 +83,7 @@ class GovernanceLogicTests(unittest.TestCase):
             "cogs/moderation_warnings.py": ("WARN", "WARNING_REMOVE"),
             "cogs/moderation_history.py": ("INFRACTION_REMOVE",),
             "cogs/moderation.py": ("TIMEOUT",),
-            "views/ban_buttons.py": ("BAN",),
-            "views/kick_buttons.py": ("KICK",),
-            "views/unban_buttons.py": ("UNBAN",),
+            "views/moderation_confirm.py": ("BAN", "KICK", "UNBAN"),
         }
         for filename, actions in expected.items():
             source = root.joinpath(filename).read_text(encoding="utf-8")

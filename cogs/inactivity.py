@@ -2,24 +2,30 @@ import time
 from datetime import datetime
 
 import aiosqlite
-import discord
-import pytz
 from discord.ext import commands, tasks
 
 import config
+from utils import ticket_lifecycle
+from utils.embeds import WARNING, build
 from utils.logger import log_exception, log_inactivity, log_performance
-from utils.ticket_actions import close_ticket_channel
+from utils.members import resolve_member
+from utils.ticket_database import (
+    get_open_tickets,
+    mark_ticket_deleted,
+    mark_ticket_warned,
+)
 
-
-def guild_timezone(guild_id):
-    return pytz.timezone(config.get_timezone(guild_id))
+AUTO_CLOSE_REASON = "Closed automatically: the ticket owner did not reply."
 
 
 def hours_since(value, guild_id, now=None):
     if not value:
         return 0.0
-    timezone = guild_timezone(guild_id)
-    parsed = datetime.fromisoformat(value)
+    timezone = ticket_lifecycle.guild_timezone(guild_id)
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return 0.0
     if parsed.tzinfo is None:
         parsed = timezone.localize(parsed)
     current = now or datetime.now(timezone)
@@ -38,139 +44,67 @@ class Inactivity(commands.Cog):
     @tasks.loop(minutes=30)
     async def check_inactivity(self):
         started = time.perf_counter()
-        log_inactivity("Running 30-minute inactivity audit on open tickets")
-        async with aiosqlite.connect(config.DATABASE) as db:
-            cursor = await db.execute(
-                "SELECT channel_id, guild_id, user_id, warned_inactive, created_at, warned_at, waiting_on, waiting_changed_at FROM tickets WHERE status='open'"
-            )
-            rows = await cursor.fetchall()
-
-        for (
-            channel_id,
-            guild_id,
-            user_id,
-            warned,
-            created_at,
-            warned_at,
-            waiting_on,
-            waiting_changed_at,
-        ) in rows:
-            guild = self.bot.get_guild(guild_id)
+        for ticket in await get_open_tickets():
+            guild = self.bot.get_guild(ticket["guild_id"])
             if guild is None:
-                log_inactivity(
-                    "Configured guild is unavailable", details=f"Guild ID: {guild_id}"
-                )
                 continue
-
-            channel = guild.get_channel(channel_id)
+            channel = guild.get_channel(ticket["channel_id"])
             if channel is None:
-                async with aiosqlite.connect(config.DATABASE) as db:
-                    await db.execute(
-                        "UPDATE tickets SET status='deleted', closed_at=? WHERE channel_id=? AND guild_id=?",
-                        (
-                            datetime.now(guild_timezone(guild_id)).isoformat(),
-                            channel_id,
-                            guild_id,
-                        ),
-                    )
-                    await db.commit()
+                await mark_ticket_deleted(ticket["channel_id"])
                 log_inactivity(
                     "Missing channel marked deleted",
-                    details=f"Guild ID: {guild_id}, Channel ID: {channel_id}",
+                    details=f"Guild ID: {guild.id}, Channel ID: {ticket['channel_id']}",
                 )
                 continue
-
-            if waiting_on != "user":
+            if ticket["waiting_on"] != "user":
                 continue
-
-            if warned:
-                try:
-                    warning_age = hours_since(warned_at, guild_id)
-                except (TypeError, ValueError):
-                    warning_age = 0.0
-                if warning_age >= config.INACTIVITY_CLOSE_HOURS:
-                    try:
-                        await close_ticket_channel(
-                            channel=channel,
-                            moderator=self.bot.user,
-                            reason="Closed automatically while waiting for the ticket owner.",
-                            bot=self.bot,
-                            expected_warned_at=warned_at,
-                        )
-                    except Exception as error:
-                        log_exception(
-                            "INACTIVITY",
-                            error,
-                            guild=guild,
-                            channel=channel,
-                            context="Automatic inactivity close failed",
-                        )
-                continue
-
-            activity_reference = waiting_changed_at or created_at
             try:
-                inactive_hours = hours_since(activity_reference, guild_id)
-            except (TypeError, ValueError):
-                inactive_hours = 0.0
-
-            if inactive_hours < config.INACTIVITY_WARN_HOURS:
-                continue
-
-            applicant = guild.get_member(user_id)
-            if applicant is None:
-                try:
-                    applicant = await guild.fetch_member(user_id)
-                except discord.HTTPException as error:
-                    log_exception(
-                        "INACTIVITY",
-                        error,
-                        guild=guild,
-                        channel=channel,
-                        user=user_id,
-                        context="Failed to fetch inactive ticket applicant",
-                    )
-                    applicant = None
-
-            mention = applicant.mention if applicant else f"<@{user_id}>"
-            embed = discord.Embed(
-                title="Inactivity Warning",
-                description=(
-                    f"Hello {mention}.\n\n"
-                    f"This ticket has been inactive for {config.INACTIVITY_WARN_HOURS} hours.\n"
-                    f"It will automatically close in {config.INACTIVITY_CLOSE_HOURS} hours unless a new message is sent."
-                ),
-                color=discord.Color.orange(),
-            )
-            try:
-                await channel.send(content=mention, embed=embed)
-            except discord.HTTPException as error:
+                await self.process_ticket(guild, channel, ticket)
+            except Exception as error:
                 log_exception(
                     "INACTIVITY",
                     error,
                     guild=guild,
                     channel=channel,
-                    user=applicant or user_id,
-                    context="Inactivity warning delivery failed",
+                    context="Inactivity check failed",
                 )
-                continue
+        log_performance("worker.inactivity_audit", started, threshold_ms=1500)
 
-            warned_at_value = datetime.now(guild_timezone(guild_id)).isoformat()
-            async with aiosqlite.connect(config.DATABASE) as db:
-                await db.execute(
-                    "UPDATE tickets SET warned_inactive=1, warned_at=? WHERE channel_id=? AND guild_id=? AND status='open'",
-                    (warned_at_value, channel_id, guild_id),
+    async def process_ticket(self, guild, channel, ticket):
+        if ticket["warned_inactive"]:
+            if hours_since(ticket["warned_at"], guild.id) >= config.INACTIVITY_CLOSE_HOURS:
+                await ticket_lifecycle.close_ticket_channel(
+                    channel,
+                    self.bot.user,
+                    AUTO_CLOSE_REASON,
+                    self.bot,
+                    expected_warned_at=ticket["warned_at"],
                 )
-                await db.commit()
-            log_inactivity(
-                "Issued inactivity warning",
-                channel,
-                applicant,
-                details=f"Inactive hours: {inactive_hours:.1f}",
-            )
-        log_performance(
-            "worker.inactivity_audit",
-            started,
-            threshold_ms=1500,
+            return
+        reference = ticket["waiting_changed_at"] or ticket["created_at"]
+        inactive_hours = hours_since(reference, guild.id)
+        if inactive_hours < config.INACTIVITY_WARN_HOURS:
+            return
+        member = await resolve_member(guild, ticket["user_id"])
+        mention = member.mention if member else f"<@{ticket['user_id']}>"
+        await channel.send(
+            content=mention,
+            embed=build(
+                "Inactivity Reminder",
+                (
+                    f"This ticket has had no reply for {config.INACTIVITY_WARN_HOURS} hours. "
+                    f"It closes automatically in {config.INACTIVITY_CLOSE_HOURS} hours unless you reply."
+                ),
+                color=WARNING,
+                footer="Ticket",
+            ),
+        )
+        await mark_ticket_warned(channel.id, ticket_lifecycle.now_iso(guild.id))
+        log_inactivity(
+            "Issued inactivity warning",
+            channel,
+            member,
+            details=f"Inactive hours: {inactive_hours:.1f}",
         )
 
     @check_inactivity.before_loop
@@ -179,9 +113,8 @@ class Inactivity(commands.Cog):
 
     @check_inactivity.error
     async def check_inactivity_error(self, error):
-        log_exception(
-            "INACTIVITY", error, context="Inactivity background worker stopped"
-        )
+        log_exception("INACTIVITY", error, context="Inactivity background worker stopped")
+
 
 async def setup(bot):
     await bot.add_cog(Inactivity(bot))

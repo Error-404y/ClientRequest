@@ -1,35 +1,97 @@
-from datetime import timedelta
-
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 import config
-from utils.database import add_infraction
 from utils.embeds import error as error_embed
-from utils.governance import (
-    appeal_view,
-    approval_queued_embed,
-    queue_moderation_approval,
-)
-from utils.logger import log_dm, log_exception, log_interaction, log_mod
-from utils.permissions import can_moderate_target, is_staff
+from utils.governance import approval_queued_embed, queue_moderation_approval
+from utils.logger import log_command, log_exception
+from utils.members import resolve_banned_user, resolve_user
+from utils.moderation import MAX_TIMEOUT_SECONDS, case_embed, perform_action
+from utils.permissions import can_ban, can_kick, can_moderate_target, is_staff
+from views.moderation_confirm import ModerationConfirm, confirm_embed
 
 UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600}
 UNIT_NAMES = {"s": "seconds", "m": "minutes", "h": "hours"}
+CONFIRMABLE = {
+    "BAN": (can_ban, resolve_user),
+    "UNBAN": (can_ban, resolve_banned_user),
+    "KICK": (can_kick, resolve_user),
+}
 
 
 class Moderation(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @app_commands.command(
-        name="mutez", description="Temporarily timeout a server member"
-    )
+    async def reject(self, interaction, message):
+        embed = error_embed(message)
+        if interaction.response.is_done():
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    async def confirm(self, interaction, action, user_input, reason):
+        log_command(
+            interaction.user,
+            f"/{action.lower()}z",
+            interaction.channel,
+            f"user={user_input}, reason={reason}",
+        )
+        guild = interaction.guild
+        if guild is None or not config.is_guild_configured(guild.id):
+            await self.reject(interaction, "This command only works in a configured server.")
+            return
+        permission, resolver = CONFIRMABLE[action]
+        if not permission(interaction.user):
+            await self.reject(interaction, "You do not have permission to use this command.")
+            return
+        target, target_name, target_id = await resolver(guild, self.bot, user_input)
+        if not target and not target_id:
+            await self.reject(interaction, f"No user matches `{user_input}`.")
+            return
+        await interaction.response.send_message(
+            embed=confirm_embed(action, target_name, reason),
+            view=ModerationConfirm(
+                action, interaction.user.id, target or target_id, target_name, reason
+            ),
+        )
+
+    @app_commands.command(name="banz", description="Ban a user after confirmation")
+    @app_commands.describe(user="Username, mention or user ID", reason="Reason for the ban")
+    async def banz(
+        self,
+        interaction: discord.Interaction,
+        user: app_commands.Range[str, 1, 100],
+        reason: app_commands.Range[str, 1, 400] | None = None,
+    ):
+        await self.confirm(interaction, "BAN", user, reason)
+
+    @app_commands.command(name="unbanz", description="Unban a user after confirmation")
+    @app_commands.describe(user="Username, mention or user ID", reason="Reason for the unban")
+    async def unbanz(
+        self,
+        interaction: discord.Interaction,
+        user: app_commands.Range[str, 1, 100],
+        reason: app_commands.Range[str, 1, 400] | None = None,
+    ):
+        await self.confirm(interaction, "UNBAN", user, reason)
+
+    @app_commands.command(name="kickz", description="Kick a member after confirmation")
+    @app_commands.describe(user="Username, mention or user ID", reason="Reason for the kick")
+    async def kickz(
+        self,
+        interaction: discord.Interaction,
+        user: app_commands.Range[str, 1, 100],
+        reason: app_commands.Range[str, 1, 400] | None = None,
+    ):
+        await self.confirm(interaction, "KICK", user, reason)
+
+    @app_commands.command(name="mutez", description="Time out a member")
     @app_commands.describe(
-        user="Member to timeout",
-        time="Timeout length",
-        unit="Use seconds, minutes, or hours",
+        user="Member to time out",
+        time="Length of the timeout",
+        unit="Seconds, minutes or hours",
         reason="Reason for the timeout",
     )
     @app_commands.choices(
@@ -43,61 +105,43 @@ class Moderation(commands.Cog):
         self,
         interaction: discord.Interaction,
         user: discord.Member,
-        time: app_commands.Range[int, 1, 2419200],
+        time: app_commands.Range[int, 1, MAX_TIMEOUT_SECONDS],
         unit: app_commands.Choice[str],
         reason: app_commands.Range[str, 3, 300] | None = None,
     ):
         guild = interaction.guild
+        log_command(
+            interaction.user,
+            "/mutez",
+            interaction.channel,
+            f"user={user.id}, time={time}{unit.value}, reason={reason}",
+        )
         if guild is None or not config.is_guild_configured(guild.id):
-            await interaction.response.send_message(
-                embed=error_embed(
-                    "This command can only be used in a configured server."
-                ),
-                ephemeral=True,
-            )
+            await self.reject(interaction, "This command only works in a configured server.")
             return
         if not is_staff(interaction.user):
-            await interaction.response.send_message(
-                embed=error_embed("You do not have permission to timeout members."),
-                ephemeral=True,
-            )
+            await self.reject(interaction, "You do not have permission to time out members.")
             return
         seconds = time * UNIT_SECONDS[unit.value]
-        if seconds > 2_419_200:
-            await interaction.response.send_message(
-                embed=error_embed("Discord timeouts cannot exceed 28 days."),
-                ephemeral=True,
-            )
+        if seconds > MAX_TIMEOUT_SECONDS:
+            await self.reject(interaction, "Timeouts cannot be longer than 28 days.")
             return
         if user.bot:
-            await interaction.response.send_message(
-                embed=error_embed("Bots cannot be timed out."), ephemeral=True
-            )
+            await self.reject(interaction, "Bots cannot be timed out.")
             return
         if not can_moderate_target(interaction.user, user):
-            await interaction.response.send_message(
-                embed=error_embed(
-                    "You cannot timeout yourself, the server owner, or a member with an equal or higher role."
-                ),
-                ephemeral=True,
+            await self.reject(
+                interaction,
+                "You cannot moderate yourself, the server owner or a member with an equal or higher role.",
             )
             return
-        bot_member = guild.me
-        if bot_member is None or not bot_member.guild_permissions.moderate_members:
-            await interaction.response.send_message(
-                embed=error_embed("I require the Moderate Members permission."),
-                ephemeral=True,
-            )
+        if guild.me is None or not guild.me.guild_permissions.moderate_members:
+            await self.reject(interaction, "I need the Moderate Members permission.")
             return
-        if user.top_role >= bot_member.top_role:
-            await interaction.response.send_message(
-                embed=error_embed(
-                    "My highest role must be above the selected member's highest role."
-                ),
-                ephemeral=True,
-            )
+        if user.top_role >= guild.me.top_role:
+            await self.reject(interaction, "My highest role must be above the member's highest role.")
             return
-        reason_text = reason or "No reason provided"
+        reason_text = reason or "No reason given"
         duration_text = f"{time} {UNIT_NAMES[unit.value]}"
         await interaction.response.defer(ephemeral=True)
         try:
@@ -109,33 +153,25 @@ class Moderation(commands.Cog):
                 user.id,
                 user.display_name,
                 reason_text,
-                {
-                    "duration_seconds": seconds,
-                    "duration_text": duration_text,
-                },
+                {"duration_seconds": seconds, "duration_text": duration_text},
             )
         except RuntimeError as error:
-            await interaction.followup.send(
-                embed=error_embed(str(error)), ephemeral=True
-            )
+            await self.reject(interaction, str(error))
             return
         if approval:
-            await interaction.followup.send(
-                embed=approval_queued_embed(approval), ephemeral=True
-            )
+            await interaction.followup.send(embed=approval_queued_embed(approval), ephemeral=True)
             return
-        audit_reason = (
-            f"{reason_text} | Duration: {duration_text} | Moderator: "
-            f"{interaction.user} ({interaction.user.id})"
-        )
-        log_interaction(
-            interaction.user,
-            "mutez",
-            interaction.channel,
-            details=f"Target: {user.id}, Duration: {duration_text}",
-        )
         try:
-            await user.timeout(timedelta(seconds=seconds), reason=audit_reason)
+            uuid, dm_sent = await perform_action(
+                guild,
+                interaction.user,
+                "TIMEOUT",
+                user,
+                user.display_name,
+                reason_text,
+                duration_seconds=seconds,
+                duration_text=duration_text,
+            )
         except discord.HTTPException as error:
             reference = log_exception(
                 "MODERATION",
@@ -145,122 +181,24 @@ class Moderation(commands.Cog):
                 user=interaction.user,
                 context=f"Timeout rejected for target {user.id}",
             )
-            await interaction.followup.send(
-                embed=error_embed(
-                    f"Discord rejected the timeout because of permissions, role hierarchy, or an unavailable member. Error reference: `{reference}`"
-                ),
-                ephemeral=True,
+            await self.reject(
+                interaction,
+                f"Discord rejected the timeout. Error reference: `{reference}`",
             )
             return
-        try:
-            infraction_uuid = await add_infraction(
-                user_id=user.id,
-                moderator_id=interaction.user.id,
-                action_type="TIMEOUT",
-                reason=f"{reason_text} | Duration: {duration_text}",
-                guild_id=guild.id,
-            )
-        except Exception as record_error:
-            reference = log_exception(
-                "DATABASE",
-                record_error,
-                guild=guild,
-                channel=interaction.channel,
-                user=interaction.user,
-                context=f"Timeout record creation failed for target {user.id}",
-            )
-            reverted = False
-            try:
-                await user.timeout(
-                    None,
-                    reason=f"Timeout reverted after record failure | Moderator: {interaction.user} ({interaction.user.id})",
-                )
-                reverted = True
-            except discord.HTTPException as rollback_error:
-                log_exception(
-                    "MODERATION",
-                    rollback_error,
-                    guild=guild,
-                    channel=interaction.channel,
-                    user=interaction.user,
-                    context=f"Failed to revert unrecorded timeout for target {user.id}",
-                )
-            message = (
-                "The timeout was reverted because its tracking record could not be created."
-                if reverted
-                else "The timeout was applied, but its tracking record could not be created. Remove it manually and inspect the error logs immediately."
-            )
-            await interaction.followup.send(
-                embed=error_embed(f"{message} Error reference: `{reference}`"),
-                ephemeral=True,
-            )
-            return
-        log_mod(
-            "TIMEOUT",
-            interaction.user,
-            user,
-            reason_text,
-            extra=f"guild={guild.id}, duration={duration_text}, uuid={infraction_uuid}",
-        )
-        embed = discord.Embed(
-            title="Member Timeout Applied",
-            description="The member has been temporarily restricted from communicating in this server.",
-            color=discord.Color.orange(),
-            timestamp=discord.utils.utcnow(),
-        )
-        embed.add_field(
-            name="Member", value=f"{user.mention}\n`{user.id}`", inline=True
-        )
-        embed.add_field(
-            name="Moderator",
-            value=f"{interaction.user.mention}\n`{interaction.user.id}`",
-            inline=True,
-        )
-        embed.add_field(name="Duration", value=duration_text, inline=True)
-        embed.add_field(name="Reason", value=reason_text, inline=False)
-        embed.add_field(
-            name="Infraction UUID", value=f"`{infraction_uuid}`", inline=False
-        )
-        embed.add_field(
-            name="Record Lookup",
-            value="Authorized staff can inspect this action with `/findz` or `/infraction`.",
-            inline=False,
-        )
-        embed.set_thumbnail(url=user.display_avatar.url)
-        embed.set_footer(text=f"{config.BOT_NAME} | Moderation Record")
-        await interaction.followup.send(embed=embed, ephemeral=True)
-        dm_embed = discord.Embed(
-            title="You Have Been Timed Out",
-            description=f"A temporary communication restriction was applied in **{guild.name}**.",
-            color=discord.Color.orange(),
-            timestamp=discord.utils.utcnow(),
-        )
-        dm_embed.add_field(name="Duration", value=duration_text, inline=True)
-        dm_embed.add_field(name="Reason", value=reason_text, inline=False)
-        dm_embed.add_field(name="Reference", value=f"`{infraction_uuid}`", inline=False)
-        dm_embed.set_footer(text=f"{config.BOT_NAME} | Moderation Notice")
-        try:
-            await user.send(
-                embed=dm_embed,
-                view=appeal_view(guild.id, infraction_uuid),
-            )
-            log_dm(user, "Timeout Notice", success=True)
-        except discord.Forbidden:
-            log_dm(
+        await interaction.followup.send(
+            embed=case_embed(
+                "TIMEOUT",
                 user,
-                "Timeout Notice",
-                success=False,
-                error_detail="Direct Messages Disabled",
-            )
-        except discord.HTTPException as error:
-            log_dm(user, "Timeout Notice", success=False, error_detail=str(error))
-            log_exception(
-                "DM",
-                error,
-                guild=guild,
-                user=user,
-                context="Failed to deliver timeout notice",
-            )
+                user.display_name,
+                interaction.user,
+                reason_text,
+                uuid,
+                dm_sent=dm_sent,
+                duration=duration_text,
+            ),
+            ephemeral=True,
+        )
 
 
 async def setup(bot):

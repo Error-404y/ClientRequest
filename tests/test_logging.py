@@ -2,7 +2,7 @@ import re
 import unittest
 from unittest.mock import patch
 
-from cogs.diagnostics import format_uptime
+from utils.embeds import duration
 from utils.logger import create_error_fingerprint, create_error_reference, log, redact
 
 
@@ -27,7 +27,7 @@ class LoggingTests(unittest.TestCase):
         self.assertNotEqual(first, second)
 
     def test_uptime_format(self):
-        self.assertEqual(format_uptime(90061), "1d 1h 1m 1s")
+        self.assertEqual(duration(90061), "1d 1h")
 
     def test_error_fingerprints_group_same_failure(self):
         fingerprints = []

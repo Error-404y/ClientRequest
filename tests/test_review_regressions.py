@@ -12,9 +12,10 @@ import discord
 import config
 from cogs.governance import Governance
 from cogs.moderation import Moderation
-from cogs.tickets import TicketControlRecovery
+from cogs.tickets import Tickets
 from cogs.transcript import download_file
-from utils.database import close_ticket, create_ticket_record, setup_database
+from utils.database import setup_database
+from utils.ticket_database import close_ticket, create_ticket_record
 from views.ticket_buttons import CloseTicketModal, PrioritySelectionView
 
 
@@ -27,6 +28,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
     async def test_timeout_acknowledges_before_approval_network_work(self):
         interaction = SimpleNamespace(
             user=SimpleNamespace(id=123),
+            channel=None,
             guild=SimpleNamespace(
                 id=1,
                 me=SimpleNamespace(
@@ -134,7 +136,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         )
         channel.history = empty_history
         channel.send = AsyncMock(return_value=SimpleNamespace(id=789))
-        cog = TicketControlRecovery(SimpleNamespace(get_channel=lambda _: channel))
+        cog = Tickets(SimpleNamespace(get_channel=lambda _: channel))
         record = dict(
             id=1,
             channel_id=123,
@@ -172,7 +174,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         channel.guild = SimpleNamespace(id=1)
         channel.history = history
         channel.fetch_message = AsyncMock(return_value=SimpleNamespace(id=456))
-        cog = TicketControlRecovery(SimpleNamespace(get_channel=lambda _: channel))
+        cog = Tickets(SimpleNamespace(get_channel=lambda _: channel))
         record = dict(
             id=1,
             channel_id=123,
@@ -205,7 +207,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         channel.send = AsyncMock()
-        cog = TicketControlRecovery(SimpleNamespace(get_channel=lambda _: channel))
+        cog = Tickets(SimpleNamespace(get_channel=lambda _: channel))
         record = dict(id=1, channel_id=123, control_message_id=456)
         with (
             patch(
@@ -220,12 +222,13 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_revoked_staff_cannot_submit_close_or_priority(self):
         interaction = SimpleNamespace(
-            user=object(), response=SimpleNamespace(send_message=AsyncMock())
+            user=object(),
+            response=SimpleNamespace(send_message=AsyncMock(), is_done=lambda: False),
         )
         with (
             patch("views.ticket_buttons.is_staff", return_value=False),
-            patch("views.ticket_buttons.close_ticket_channel", AsyncMock()) as close,
-            patch("utils.database.set_ticket_priority", AsyncMock()) as priority,
+            patch("utils.ticket_lifecycle.close_ticket_channel", AsyncMock()) as close,
+            patch("views.ticket_buttons.set_ticket_priority", AsyncMock()) as priority,
         ):
             await CloseTicketModal.on_submit(SimpleNamespace(), interaction)
             await PrioritySelectionView.update_priority(
@@ -266,8 +269,8 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             patch("cogs.tickets.log_ticket"),
             patch("cogs.tickets.log_interaction"),
         ):
-            await TicketControlRecovery.labelz.callback(
-                SimpleNamespace(), interaction, SimpleNamespace(value="Technical")
+            await Tickets.labelz.callback(
+                Tickets(SimpleNamespace()), interaction, SimpleNamespace(value="Technical")
             )
         self.assertIn(
             "could not be updated",
